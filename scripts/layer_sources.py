@@ -338,6 +338,23 @@ def _from_kml(data: bytes) -> tuple[list[dict], int]:
     return feats, 4326
 
 
+def _parse_7z(data: bytes, keep, crs_hint):
+    """Unpack a .7z to a temporary folder (on disk: these files are big), zip it up lazily and read it."""
+    try:
+        import py7zr
+    except ImportError:
+        raise SourceError("the file is a .7z archive; the build needs the py7zr package (in requirements.txt).")
+    with tempfile.TemporaryDirectory() as tmp:
+        with py7zr.SevenZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(path=tmp)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+            for path in Path(tmp).rglob("*"):
+                if path.is_file():
+                    zf.write(path, path.relative_to(tmp).as_posix())
+        return parse(buffer.getvalue(), "unpacked.zip", keep, crs_hint)
+
+
 def _shapefile_in_zip(zf, files: list[str], shp: str, keep):
     base = shp[:-4]
 
@@ -357,11 +374,17 @@ def parse(data: bytes, name: str, keep, crs_hint: int | None) -> tuple[list[dict
     """(features, EPSG of their coordinates, .prj text) from file contents."""
     name, _, inner = name.partition("#")
     lower = name.lower()
+    if lower.endswith(".7z") or data[:6] == b"7z\xbc\xaf\x27\x1c":
+        return _parse_7z(data, keep, crs_hint)
     if lower.endswith((".zip", ".kmz")) or data[:2] == b"PK":
         zf = zipfile.ZipFile(io.BytesIO(data))
         files = [n for n in zf.namelist() if not n.endswith("/") and "__MACOSX" not in n]
         if inner:
             files = [n for n in files if n.lower().endswith(inner.lower())] or files
+        if not any(n.lower().endswith((".shp", ".geojson", ".json", ".gpkg", ".csv", ".kml")) for n in files):
+            inner_7z = next((n for n in files if n.lower().endswith(".7z")), None)
+            if inner_7z:                               # a 7-Zip archive inside the zip
+                return _parse_7z(zf.read(inner_7z), keep, crs_hint)
         for ext in (".shp", ".geojson", ".json", ".gpkg", ".csv", ".kml"):
             hits = [n for n in files if n.lower().endswith(ext)]
             if not hits:

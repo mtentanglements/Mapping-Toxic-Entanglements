@@ -8,7 +8,8 @@
 - **Real layers:** Guadeloupe chlordecone zones (DEAL Guadeloupe, 2005), Martinique population (INSEE 200 m grid) and administrative boundaries (geoBoundaries). The Antilles soil placeholder now covers Martinique only; the Cameroon gap is a real "no public data" outline, no longer counted as synthetic.
 - **New layer kind `boundaries`** (outlines only).
 - **Map page (v6.1):** collapsed panels shrink to their title, the Pathways switch stays in place while the evidence views scroll, larger collapse arrows, opens on All time.
-- New Python packages for the build: `pyproj` (coordinate systems) and `requests`.
+- New Python packages for the build: `pyproj` (coordinate systems), `requests` and `py7zr` (INSEE ships .7z archives).
+- **Privacy guard:** a layer publishes only its *Columns to show*; without that list, columns that look like personal information (names, addresses…) are held back automatically. Large layers are simplified (about 5 m) so the map stays fast; Check result shows the range of the Colour by column.
 
 ## v6 (December 2026): MapLibre and area layers
 

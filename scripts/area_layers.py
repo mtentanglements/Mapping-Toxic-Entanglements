@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import math
+import re
 from datetime import date
 from pathlib import Path
 
@@ -45,7 +46,12 @@ SHEET_COLUMNS = {   # Layers tab header -> internal key
     "colour by": "value_field", "color by": "value_field", "colours": "colors", "colors": "colors",
     "unit": "unit", "show at start": "show_at_start", "required columns": "required_fields",
     "where it comes from": "real_source", "what's needed": "what_to_get", "licence": "licence", "license": "licence",
+    "columns to show": "show_columns",
 }
+# Column names that look like personal information: never published unless listed in "Columns to show".
+PERSONAL = re.compile(r"(^|_)(nom|name|prenom|surname|firstname|exploit|owner|proprio|propri|adress|address|addr|"
+                      r"email|mail|tel|phone|siret|siren|pacage|parcel_owner)", re.I)
+BIG_LAYER = 2000          # features; above this, shapes are simplified so the map stays fast
 
 
 def normalize(raw: dict, row_number: int | None = None) -> dict:
@@ -156,6 +162,62 @@ def bbox(features: list[dict]) -> list[float] | None:
             round(max(p[0] for p in pts), 4), round(max(p[1] for p in pts), 4)]
 
 
+# ---------- making big layers light enough for a web map ----------
+def _simplify_ring(ring: list, tolerance: float) -> list:
+    """Douglas-Peucker on one ring; keeps at least 4 points so the ring stays a closed shape."""
+    if len(ring) <= 5:
+        return ring
+    keep = [False] * len(ring)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(ring) - 1)]
+    while stack:
+        a, b = stack.pop()
+        (x1, y1), (x2, y2) = ring[a][:2], ring[b][:2]
+        dx, dy = x2 - x1, y2 - y1
+        norm = dx * dx + dy * dy
+        best, index = 0.0, None
+        for i in range(a + 1, b):
+            px, py = ring[i][:2]
+            if norm:
+                t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / norm))
+                d = (px - x1 - t * dx) ** 2 + (py - y1 - t * dy) ** 2
+            else:
+                d = (px - x1) ** 2 + (py - y1) ** 2
+            if d > best:
+                best, index = d, i
+        if index is not None and best > tolerance * tolerance:
+            keep[index] = True
+            stack += [(a, index), (index, b)]
+    out = [p for p, k in zip(ring, keep) if k]
+    return out if len(out) >= 4 else ring
+
+
+def lighten(geom: dict, tolerance: float = 0.00005, digits: int = 5) -> dict:
+    """Simplify polygons (tolerance in degrees, 0.00005 = about 5 m) and round coordinates."""
+    def rnd(c):
+        return [round(c[0], digits), round(c[1], digits)]
+    if geom["type"] == "Polygon":
+        return {"type": "Polygon", "coordinates": [[rnd(p) for p in _simplify_ring(r, tolerance)] for r in geom["coordinates"]]}
+    if geom["type"] == "MultiPolygon":
+        return {"type": "MultiPolygon", "coordinates": [[[rnd(p) for p in _simplify_ring(r, tolerance)] for r in poly]
+                                                         for poly in geom["coordinates"]]}
+    if geom["type"] == "Point":
+        return {"type": "Point", "coordinates": rnd(geom["coordinates"])}
+    return geom
+
+
+def value_range(features: list[dict], column: str) -> str:
+    """What a column holds, to help choose Colours: 'from 0 to 12.5' or 'values: 1, 2, 3'."""
+    values = [f["properties"].get(column) for f in features if f["properties"].get(column) not in (None, "")]
+    if not values:
+        return f"'{column}' is empty"
+    numbers = [v for v in values if isinstance(v, (int, float))]
+    if len(numbers) == len(values):
+        return f"{column} from {min(numbers):g} to {max(numbers):g}"
+    distinct = sorted({str(v) for v in values})
+    return f"{column} values: " + ", ".join(distinct[:8]) + (f" (+{len(distinct) - 8} more)" if len(distinct) > 8 else "")
+
+
 # ---------- checking one layer ----------
 def _required_columns(row: dict) -> list[str]:
     cols = [c.strip() for c in row.get("required_fields", "").split(";") if c.strip()]
@@ -204,11 +266,34 @@ def check(row: dict, root: Path, drive) -> tuple[dict | None, list[str], list[st
     if status == "real" and any((f.get("properties") or {}).get("synthetic") is True for f in keep):
         problems.append(f"Layer '{lid}' is marked real but its features still say synthetic: true.")
 
-    columns = ", ".join([k for k in (keep[0].get("properties") or {}) if k != "synthetic"][:12]) if keep else ""
-    notes.append(f"columns: {columns}" if columns else "no columns")
+    all_columns = [k for k in (keep[0].get("properties") or {}) if k != "synthetic"] if keep else []
+    notes.append(f"columns: {', '.join(all_columns[:14])}" if all_columns else "no columns")
+    if row.get("value_field") and keep:
+        notes.append(value_range(keep, row["value_field"]))
+
+    # Which columns go public: the listed ones, or everything except what looks like personal information.
+    listed = [c.strip() for c in row.get("show_columns", "").split(";") if c.strip()]
+    if listed:
+        lower = {c.casefold() for c in listed + _required_columns(row)}
+        public = [c for c in all_columns if c.casefold() in lower]
+        missing = [c for c in listed if c.casefold() not in {a.casefold() for a in all_columns}]
+        if missing:
+            problems.append(f"Layer '{lid}': Columns to show names columns the data doesn't have: {', '.join(missing)}.")
+    else:
+        held = [c for c in all_columns if PERSONAL.search(c)]
+        public = [c for c in all_columns if c not in held]
+        if held:
+            notes.append(f"not published (may be personal information): {', '.join(held)}")
+
+    light = len(keep) > BIG_LAYER
+    if light:
+        notes.append(f"shapes simplified to about 5 m because the layer is large")
     # The Status column, not the file, decides whether a layer is synthetic; the map labels it from this flag.
-    out = [{"type": "Feature", "geometry": f["geometry"],
-            "properties": {**(f.get("properties") or {}), "synthetic": status == "synthetic"}} for f in keep]
+    out = []
+    for f in keep:
+        props = f.get("properties") or {}
+        out.append({"type": "Feature", "geometry": lighten(f["geometry"]) if light else f["geometry"],
+                    "properties": {**{c: props.get(c) for c in public}, "synthetic": status == "synthetic"}})
     return {"type": "FeatureCollection", "features": out}, problems, notes
 
 
