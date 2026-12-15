@@ -7,14 +7,21 @@ A public map of kepone (chlordecone) itineraries, built from the project's Googl
 ## How it works
 
 ```
-Página1 tab  →  GitHub workflow  →  Neo4j graph  →  public map (GitHub Pages)
-(researchers)    (click Run)        (knowledge base)  (anyone with the link)
+Página1 tab        ┐
+Relationships tab  ┘ →  GitHub workflow  →  Neo4j graph  →  public map (GitHub Pages)
+(researchers)            (click Run)        (knowledge base)  (anyone with the link)
 ```
 
 1. Researchers add rows to the **Página1** tab of the Google Sheet.
 2. Someone clicks **Run workflow** on this repository's **Actions** tab. It also runs by itself every night.
 3. The workflow reads the sheet and checks every row. It looks up any new place names and adds them to the **Places** tab, updates the Neo4j graph, and publishes the map.
 4. A few minutes later the map link shows the new data.
+
+The **area layers** (contamination zones, sampling points, population grids) live in the repository's `layers/` folder, not in the sheet. Each run checks them, works out which places fall inside or near which zones, and puts them on the map. **Some of them are synthetic placeholders for now**: invented values that are clearly labelled on the map, so the platform works end to end while the real data is gathered. See [`layers/README.md`](layers/README.md) for what each layer needs and how to replace a placeholder.
+
+The **Relationships** tab is optional. Each row is one leg of a pathway: what moved or acted from one place to another, when, and on what evidence. The map draws these as arrows and lets readers step through a route. A row with a problem there is skipped with a warning in the run summary; it never stops the map from publishing.
+
+For the design and the reasons behind it, read [`docs/architecture.md`](docs/architecture.md).
 
 If something in the sheet needs fixing, the run stops, names the row, and leaves the public map unchanged.
 
@@ -27,11 +34,17 @@ If something in the sheet needs fixing, the run stops, names the row, and leaves
 | `config.json` | Which Google Sheet and tabs to read. Edit this if the sheet changes. |
 | `scripts/publish.py` | The whole pipeline: sheet → checks → places → graph → map files |
 | `scripts/pagina1.py` | Reads Página1's columns and date styles |
+| `scripts/relationships.py` | Reads the Relationships tab (typed, directed pathway legs) |
 | `scripts/places.py` | Looks up place names (OpenStreetMap) and remembers them in the Places tab |
-| `scripts/graph.py` | Keeps the Neo4j graph in step with the sheet |
+| `scripts/graph.py` | Keeps the Neo4j graph in step with the sheet (and the area layers) |
+| `scripts/area_layers.py` | Checks the area layers, does the spatial join (which places fall in which zones) |
+| `scripts/make_synthetic_layers.py` | Writes the synthetic placeholder layers (never overwrites real ones) |
+| `scripts/topojson_to_geojson.py` | Prepares the backup basemap outlines |
+| `layers/` | The area layers (GeoJSON from QGIS) and their catalog, `layers/layers.csv`. Start with `layers/README.md` |
 | `scripts/map_files.py` | Builds the public map data and blocks private fields |
 | `scripts/validate_sheet.py`, `scripts/mte_column_guide.csv` | Allowed values and checks for each column |
-| `frontend/index.html` | The map page (MapLibre) |
+| `frontend/index.html` | The map page, built on MapLibre GL JS: globe/flat map, area layers, evidence views, pathways, record panel and timeline in one file |
+| `docs/architecture.md` | How the system fits together, why, and what comes next |
 | `files/` | PDFs that may be published (see `files/README.md`) |
 | `.github/workflows/publish-map.yml` | The "Publish map" workflow |
 
@@ -63,14 +76,15 @@ Keep the `.json` file private. It is a password. Don't email it or put it in the
 
 ### 3. Add the passwords to GitHub
 
-In the repository: **Settings → Secrets and variables → Actions → New repository secret**. Add these four:
+In the repository: **Settings → Secrets and variables → Actions → New repository secret**. Add these (copy the Neo4j values from the credentials file Aura downloads when you create the database):
 
 | Name | Value |
 |---|---|
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | The **entire contents** of the `.json` key file (open it, select all, copy, paste) |
 | `NEO4J_URI` | From the Neo4j Aura console, e.g. `neo4j+s://xxxxxxxx.databases.neo4j.io` |
-| `NEO4J_USERNAME` | Usually `neo4j` |
+| `NEO4J_USERNAME` | `NEO4J_USERNAME` in the file: on newer Aura databases the instance ID (e.g. `bb2f…`), on older ones `neo4j` |
 | `NEO4J_PASSWORD` | The Aura database password |
+| `NEO4J_DATABASE` | `NEO4J_DATABASE` in the file, if it has one (newer Aura databases). Leave it out for older ones |
 
 Once the `.json` file is saved as a secret, you can delete your downloaded copy.
 
@@ -98,14 +112,39 @@ The Neo4j secrets are optional. Without them, or if the database is paused, the 
 
 - **The nightly run** keeps the map up to date and the free Neo4j database awake. GitHub pauses scheduled runs in a repository with no changes for 60 days, and it sends an email when it does. Click **Enable workflow** on the Actions tab to resume.
 - **If Neo4j is paused** (the free tier pauses when unused), open <https://console.neo4j.io> and click **Resume**. The graph can always be rebuilt from the sheet.
+- **The basemap** comes from OpenFreeMap (free, no account, no key). If it can't be reached, the page draws a plainer backup map from Natural Earth outlines and says so in a small note.
 - **Place lookups** use OpenStreetMap's free Nominatim service. Each new place is looked up once and saved in the Places tab.
 - **Privacy:** only whitelisted fields are published. Notes and "entered by" are never published, and a run fails rather than publish them. Página1 has no "Contains PII" column, so every row is treated as a public record. Only public records belong in Página1. Documents with personal information go through the separate local scrubber first.
+
+## The Relationships tab
+
+| Column | What to write |
+|---|---|
+| ID | Optional, e.g. `REL-016`. Made up automatically if blank. |
+| Route | Name that groups legs into one journey, e.g. `The Curlone circuit`. Legs are put in order by Start. |
+| Type | `Commodity chain`, `Regulatory`, `Ownership` or `Migration` (drop-down) |
+| What moved | Optional: the substance, product, authorization or right that moved, e.g. `Kepone 5%`, `Curlone`. Shown on the map. |
+| From, To | Places, written like in Página1 (`Hopewell, Virginia, USA`). New places are looked up like any other. |
+| Actors | Optional, e.g. `Allied Chemical → SEPPIC`. For Ownership, two names joined by → also become linked organizations in the graph. |
+| Start, End | **When the movement happened**, not when a document was written: `1966`, `June 1963`, `1966-1968`. |
+| Evidence | `documented`, `testimony` or `inferred` (drop-down). Shown on the map as solid, dashed or dotted lines. |
+| Record IDs | Página1 IDs that support the leg, separated by `;`. Readers see them as the leg's evidence. |
+| Description | One or two sentences shown on the map. |
+| Found by, Reviewed by, Notes | Internal. Never published. *Reviewed by* records who checked the leg against its sources. |
+
+## Area layers
+
+The full guide is [`layers/README.md`](layers/README.md). In short:
+
+- `layers/layers.csv` lists every layer: its file, columns, colours, status and **where the real data comes from**.
+- Status is `real`, `synthetic` (placeholder, labelled SYNTHETIC on the map) or `missing` (shown on the map as "Needed").
+- To add or replace a layer: prepare it in QGIS, export it as **GeoJSON in EPSG:4326** with the columns listed in the catalog, put it in `layers/`, and set its status to `real`. The next run checks it; a layer with a problem is left off the map with a message in the run summary, and the rest still publishes.
 
 ## Trying it on your own computer (optional)
 
 ```
 pip install -r requirements.txt
-python scripts/publish.py --csv Pagina1.csv --no-graph
+python scripts/publish.py --csv Pagina1.csv --relationships Relationships.csv --no-graph
 python -m http.server -d site 8000
 ```
 
