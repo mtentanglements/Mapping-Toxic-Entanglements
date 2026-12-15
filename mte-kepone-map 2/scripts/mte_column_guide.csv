@@ -1,0 +1,23 @@
+column,required,type,allowed_values,format,example,rule,error_message
+id,yes,text,,MTE-XX-000,MTE-BR-004,"MTE- then a 2-letter capital place code, a hyphen and 3 digits. Must be unique.","Wrong format or duplicate. Use MTE-XX-000, e.g. MTE-BR-004, and don't reuse an ID."
+title,yes,text,,up to 300 characters,"Lei Federal nº 7.802/1989 / Federal Law n. 7,802/1989",Original title; add ' / ' and an English translation if not in English.,Title is required and must be 300 characters or fewer.
+language,yes,choice,en | fr | pt | es | de | pl | uk | ru | other,2-letter code,pt,Language of the source document. Non-English documents with PII can't be scrubbed yet.,Pick a language code from the list.
+node_1,yes,text,,place name,Brazil,"Main place. Countries alone are fine; write cities as 'City, Region, Country'.","Write a place name, e.g. Brazil or Hopewell, Virginia, USA."
+node_2,no,text,,place name,United States,"Second place, if the record covers two.","Write a place name, e.g. Brazil or Hopewell, Virginia, USA."
+node_3,no,text,,place name,,"Third place, if needed.","Write a place name, e.g. Brazil or Hopewell, Virginia, USA."
+creator,yes,text,,up to 200 characters,Brazilian National Congress,"Who produced the record (institution, newspaper, agency).",Creator is required (200 characters max).
+date,yes,date,,YYYY or YYYY-MM or YYYY-MM-DD,1989-07-11,"Write only as precise as you know: 1976, 1976-04 or 1976-04-19.","Wrong date format. Use YYYY, YYYY-MM or YYYY-MM-DD (e.g. 1976, 1976-04, 1976-04-19)."
+end_date,no,date,,YYYY or YYYY-MM or YYYY-MM-DD,,Only for a period (e.g. 1981 to 1991). Must not be before date.,"Wrong date format, or end_date is before date."
+date_certainty,yes,choice,as stated | approximate,from list,as stated,'approximate' if the date is a best estimate (circa).,Pick 'as stated' or 'approximate'.
+passage,yes,choice,Manufacture | Formulation | Import/Export | Regulation | Application/Use | Contamination | Embodiment | Health | Legal action | Response/Activism | Migration | Other,from list,Regulation,Stage of kepone's itinerary this record documents.,Pick a passage from the list.
+passage_2,no,choice,Manufacture | Formulation | Import/Export | Regulation | Application/Use | Contamination | Embodiment | Health | Legal action | Response/Activism | Migration | Other,from list,,"A second passage, if the record covers two.","Pick a passage from the list, or leave blank."
+register,yes,choice,Government report | Regulatory records | Summary of scientific studies | Contamination data | Scientific study | Press / news | Press release | Court record | Corporate record | Archival correspondence | Oral history / testimony | Other,from list,Regulatory records,Type of source.,Pick a register from the list.
+description,yes,text,,up to 2000 characters,Established Brazil's first comprehensive pesticides law...,Description and significance for the project.,Description is required (2000 characters max).
+chlordecone_finding,no,choice,"presence documented | monitored, not found | not addressed",from list,"monitored, not found","Does the record document chlordecone's presence, report monitoring that did not find it, or not address it?","Pick a value from the list, or leave blank."
+contains_pii,yes,choice,no | yes | unsure,from list,no,'yes' or 'unsure' sends the document through the local scrubber and review. Public records are usually 'no'.,"Pick no, yes or unsure."
+file_type,yes,choice,link | pdf | link and pdf,from list,link,"How the source will be shown: a link, a hosted PDF, or both.","Pick link, pdf or link and pdf."
+link,if file_type has link,url,,https://...,https://www.planalto.gov.br/ccivil_03/leis/l7802.htm,Direct web address. No Google redirect links (google.com/url?...).,"Not a valid link. It must start with http:// or https://, have no spaces, and not be a google.com/url redirect."
+file_name,if file_type has pdf,text,,<id>.pdf,MTE-BR-004.pdf,PDF file named exactly after the ID.,"File name must be the ID followed by .pdf, e.g. MTE-BR-004.pdf."
+rights,yes,choice,public domain | link only | permission granted | unknown,from list,public domain,Can the file be hosted? Copyrighted material (e.g. newspapers) is 'link only' unless permission was granted.,Pick a rights value from the list.
+notes,no,text,,free text,Check whether Ordinance 329 covers chlordecone,Internal notes. Never published.,
+entered_by,no,text,,initials,YA,Who entered the row.,
