@@ -6,19 +6,16 @@ These files are fake. They exist so the whole platform (build, graph, map) can b
 tested before the real spatial data is in hand, and so researchers can see exactly what each
 real layer has to look like. Every feature carries "synthetic": true and the map labels it.
 
-Each placeholder has the same file name, geometry type and columns that the real layer must
-have (see layers/layers.csv and layers/README.md). To replace one: prepare the real layer in
-QGIS, export it as GeoJSON (EPSG:4326) with the same columns, save it over the placeholder,
-and change its row in layers.csv from "synthetic" to "real".
+Each placeholder has the columns the real layer must have (see the Layers tab and the Metadata
+tab). To replace one, change its row in the Layers tab: put the real data's link (or drive:<file>)
+in Source and set Status to real. The placeholder file is then simply no longer used.
 
 Run again any time (the output is the same every run):
   python scripts/make_synthetic_layers.py
-It only writes layers whose status in layers.csv is still "synthetic", so it never overwrites
-real data.
+It never overwrites a file in layers/ that isn't a synthetic placeholder.
 """
 from __future__ import annotations
 
-import csv
 import json
 import math
 import random
@@ -83,12 +80,11 @@ def grid_cells(ring, west, east, south, north, size):
         lat += size
 
 
-# Banana belts where the fake soil cells go, with a few "hot spots" (lon, lat, strength, spread).
+# The banana belt where the fake soil cells go, with a few "hot spots" (lon, lat, strength, spread).
+# (Guadeloupe uses the real DEAL Guadeloupe zones, so it has no placeholder.)
 SOIL_BELTS = [
     {"island": "Martinique", "ring": MARTINIQUE, "box": (-61.16, -60.96, 14.66, 14.87),
      "hot_spots": [(-61.08, 14.80, 1.0, 0.04), (-61.02, 14.73, 0.8, 0.035), (-61.12, 14.70, 0.5, 0.03)]},
-    {"island": "Guadeloupe", "ring": BASSE_TERRE, "box": (-61.70, -61.56, 15.97, 16.14),
-     "hot_spots": [(-61.60, 16.05, 1.0, 0.035), (-61.65, 15.99, 0.7, 0.03)]},
 ]
 
 
@@ -96,7 +92,7 @@ def soil_level(value):
     return "high" if value > 0.7 else "medium" if value > 0.4 else "low" if value > 0.15 else "not detected"
 
 
-def antilles_soil(rng):
+def martinique_soil(rng):
     """Chlordecone in soil: one cell per ~1.3 km, class high / medium / low / not detected."""
     feats, size = [], 0.012
     for belt in SOIL_BELTS:
@@ -110,7 +106,7 @@ def antilles_soil(rng):
                                          "level": soil_level(value),
                                          "survey_year": rng.choice([2008, 2010, 2014, 2019]),
                                          "source": "SYNTHETIC", "synthetic": True}})
-    return fc(feats, "antilles_soil", "Chlordecone in soil, Guadeloupe and Martinique")
+    return fc(feats, "martinique_soil", "Chlordecone in soil, Martinique")
 
 
 def james_river(rng):
@@ -137,48 +133,42 @@ def port_la_nouvelle(rng):
               "port_la_nouvelle_site", "Former formulation site, Port-la-Nouvelle")
 
 
-def martinique_population(rng):
-    """People per ~1 km cell (the real INSEE grid is 200 m)."""
-    feats, size = [], 0.009
-    towns = [(-61.07, 14.61, 2600, 0.025), (-61.00, 14.62, 1400, 0.025), (-60.98, 14.78, 700, 0.02),
-             (-61.06, 14.84, 500, 0.02), (-60.88, 14.47, 450, 0.02)]
-    surface = field(rng, towns)
-    for lon, lat in grid_cells(MARTINIQUE, -61.23, -60.81, 14.39, 14.88, size):
-        pop = int(max(0, surface(lon, lat) + rng.uniform(10, 180)))
-        feats.append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": cell(lon, lat, size)},
-                      "properties": {"cell_id": f"SYN-POP-{len(feats) + 1:04d}", "population": pop,
-                                     "year": 2019, "source": "SYNTHETIC", "synthetic": True}})
-    return fc(feats, "martinique_population", "Population, Martinique")
-
-
 def cameroon_gap(rng):
-    return fc([{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[list(p) for p in MOUNGO]]},
+    """Not invented data: an outline the project drew around an area with no public data."""
+    data = fc([{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[list(p) for p in MOUNGO]]},
                 "properties": {"area_id": "GAP-CM-MOUNGO", "name": "Moungo banana zone (Njombé-Penja, Mbanga, Loum)",
                                "reason": "No public chlordecone soil or water data found (see MTE-CM-110).",
-                               "source": "Outline drawn by hand around the places in Página1", "synthetic": True}}],
+                               "source": "Outline drawn by the project around the places in Página1"}}],
               "cameroon_gap", "No public contamination data: Moungo, Cameroon")
+    data["metadata"].update(synthetic=False, note="Outline drawn by the project; the gap itself is real.")
+    return data
 
 
-MAKERS = {"antilles_soil": antilles_soil, "james_river_kepone": james_river,
-          "port_la_nouvelle_site": port_la_nouvelle, "martinique_population": martinique_population,
+MAKERS = {"martinique_soil": martinique_soil, "james_river_kepone": james_river,
+          "port_la_nouvelle_site": port_la_nouvelle,
           "cameroon_gap": cameroon_gap}
 
 
+def is_placeholder(path: Path) -> bool:
+    """True if the file is missing or was written by this script."""
+    if not path.exists():
+        return True
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8")).get("metadata", {})
+    except ValueError:
+        return False
+    return "SYNTHETIC" in meta.get("note", "") or meta.get("synthetic") is True or "drawn by the project" in meta.get("note", "")
+
+
 def main() -> None:
-    with (LAYERS / "layers.csv").open(encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-    for row in rows:
-        maker = MAKERS.get(row["id"])
-        if not maker:
+    for layer_id, maker in MAKERS.items():
+        path = LAYERS / f"{layer_id}.geojson"
+        if not is_placeholder(path):
+            print(f"skip {path.name}: it isn't a placeholder (real data is never overwritten)")
             continue
-        if row["status"].strip().lower() != "synthetic":
-            print(f"skip {row['id']}: status is '{row['status']}', not synthetic (real data is never overwritten)")
-            continue
-        rng = random.Random(row["id"])            # same output every run
-        data = maker(rng)
-        path = LAYERS / row["file"]
+        data = maker(random.Random(layer_id))            # same output every run
         path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        print(f"wrote {path.relative_to(ROOT)}: {len(data['features'])} synthetic features")
+        print(f"wrote layers/{path.name}: {len(data['features'])} features")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """
-sheet_io.py - read Página1 and the Places tab, and add newly found places.
+sheet_io.py - read the sheet's tabs, add newly found places, and write each row's check result back.
 
 Two sources, same interface:
   GoogleSheet  the live Google Sheet, through a Google service account (used by the GitHub workflow)
@@ -58,6 +58,32 @@ class GoogleSheet:
         except gspread.exceptions.WorksheetNotFound:
             return None
 
+    def write_results(self, tab: str, header: str, results: dict[int, str], default: str = "") -> None:
+        """Fill one column (found or added by its header) with a message per sheet row; other rows get `default`."""
+        import gspread
+        from gspread.utils import rowcol_to_a1
+        try:
+            ws = self.book.worksheet(tab)
+        except gspread.exceptions.WorksheetNotFound:
+            return
+        values = ws.get_all_values()
+        if not values:
+            return
+        head = values[0]
+        if header in head:
+            col = head.index(header) + 1
+        else:
+            col = len(head) + 1
+            if col > ws.col_count:
+                ws.add_cols(col - ws.col_count)
+            ws.update(range_name=rowcol_to_a1(1, col), values=[[header]], value_input_option="RAW")
+        last = max([i + 1 for i, row in enumerate(values) if any(c.strip() for c in row[:col - 1])] + [1])
+        if last < 2:
+            return
+        column = [[results.get(r, default if any(c.strip() for c in values[r - 1][:col - 1]) else "")]
+                  for r in range(2, last + 1)]
+        ws.update(range_name=f"{rowcol_to_a1(2, col)}:{rowcol_to_a1(last, col)}", values=column, value_input_option="RAW")
+
     def _places_ws(self):
         import gspread
         try:
@@ -81,6 +107,10 @@ class GoogleSheet:
 class LocalFiles:
     def __init__(self, data_csv: Path, places_csv: Path, tabs: dict[str, Path] | None = None):
         self.data_csv, self.places_csv, self.tabs = data_csv, places_csv, tabs or {}
+        self.results: dict[str, dict[int, str]] = {}      # what would be written back, for tests
+
+    def write_results(self, tab: str, header: str, results: dict[int, str], default: str = "") -> None:
+        self.results[tab] = results
 
     def read_tab(self, name: str) -> list[dict] | None:
         path = self.tabs.get(name)

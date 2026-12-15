@@ -17,7 +17,7 @@ Relationships tab  ┘ →  GitHub workflow  →  Neo4j graph  →  public map (
 3. The workflow reads the sheet and checks every row. It looks up any new place names and adds them to the **Places** tab, updates the Neo4j graph, and publishes the map.
 4. A few minutes later the map link shows the new data.
 
-The **area layers** (contamination zones, sampling points, population grids) live in the repository's `layers/` folder, not in the sheet. Each run checks them, works out which places fall inside or near which zones, and puts them on the map. **Some of them are synthetic placeholders for now**: invented values that are clearly labelled on the map, so the platform works end to end while the real data is gathered. See [`layers/README.md`](layers/README.md) for what each layer needs and how to replace a placeholder.
+The **area layers** (contamination zones, sampling points, population grids, boundaries) are listed in the sheet's **Layers** tab: one row per layer, pointing to a download link or a file in the shared Drive folder. Each run downloads and converts the data, works out which places fall inside or near which zones, and puts the layers on the map. **Some are still synthetic placeholders**: invented values, clearly labelled on the map, until the real data is found. Every run writes a **Check result** next to each row of Página1, Relationships and Layers, so the team sees what to fix without opening GitHub.
 
 The **Relationships** tab is optional. Each row is one leg of a pathway: what moved or acted from one place to another, when, and on what evidence. The map draws these as arrows and lets readers step through a route. A row with a problem there is skipped with a warning in the run summary; it never stops the map from publishing.
 
@@ -38,9 +38,11 @@ If something in the sheet needs fixing, the run stops, names the row, and leaves
 | `scripts/places.py` | Looks up place names (OpenStreetMap) and remembers them in the Places tab |
 | `scripts/graph.py` | Keeps the Neo4j graph in step with the sheet (and the area layers) |
 | `scripts/area_layers.py` | Checks the area layers, does the spatial join (which places fall in which zones) |
+| `scripts/layer_sources.py` | Downloads a layer (link, data.gouv.fr page, Drive file) and reads GeoJSON, shapefile, GeoPackage, CSV or KML |
+| `scripts/shapefile_reader.py`, `scripts/projections.py` | Shapefile reading and coordinate conversion to longitude/latitude |
 | `scripts/make_synthetic_layers.py` | Writes the synthetic placeholder layers (never overwrites real ones) |
 | `scripts/topojson_to_geojson.py` | Prepares the backup basemap outlines |
-| `layers/` | The area layers (GeoJSON from QGIS) and their catalog, `layers/layers.csv`. Start with `layers/README.md` |
+| `layers/` | The synthetic placeholders and the hand-drawn gap outline, plus `layers.csv` (a copy of the Layers tab, used only without the sheet). See `layers/README.md` |
 | `scripts/map_files.py` | Builds the public map data and blocks private fields |
 | `scripts/validate_sheet.py`, `scripts/mte_column_guide.csv` | Allowed values and checks for each column |
 | `frontend/index.html` | The map page, built on MapLibre GL JS: globe/flat map, area layers, evidence views, pathways, record panel and timeline in one file |
@@ -134,17 +136,22 @@ The Neo4j secrets are optional. Without them, or if the database is paused, the 
 
 ## Area layers
 
-The full guide is [`layers/README.md`](layers/README.md). In short:
+The full guide is [`layers/README.md`](layers/README.md), and the sheet's Metadata tab explains every column. In short, a researcher adds a row to the **Layers** tab with a download link (or `drive:<file name>` for a file in the shared Drive folder) and sets its Status; the next run does the rest and writes the result in the row.
 
-- `layers/layers.csv` lists every layer: its file, columns, colours, status and **where the real data comes from**.
-- Status is `real`, `synthetic` (placeholder, labelled SYNTHETIC on the map) or `missing` (shown on the map as "Needed").
-- To add or replace a layer: prepare it in QGIS, export it as **GeoJSON in EPSG:4326** with the columns listed in the catalog, put it in `layers/`, and set its status to `real`. The next run checks it; a layer with a problem is left off the map with a message in the run summary, and the rest still publishes.
+### One-time setup for the Drive folder
+
+Only needed for files that have no public link.
+
+1. In Google Drive (team account), create a folder called `MTE layers`.
+2. Share it with the service account's email (the `client_email` in the key) as **Viewer**, and with the team as **Editor**.
+3. In the Google Cloud project, **APIs & Services → Library → Google Drive API → Enable**.
+4. Copy the folder's ID (the code after `/folders/` in its address) into `drive_folder_id` in `config.json`.
 
 ## Trying it on your own computer (optional)
 
 ```
 pip install -r requirements.txt
-python scripts/publish.py --csv Pagina1.csv --relationships Relationships.csv --no-graph
+python scripts/publish.py --csv Pagina1.csv --relationships Relationships.csv --layers Layers.csv --no-graph
 python -m http.server -d site 8000
 ```
 

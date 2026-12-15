@@ -110,6 +110,7 @@
   .lyr .lt { line-height: 1.25; }
   .lsw { width: 18px; height: 10px; border-radius: 2px; flex: none; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08); }
   .lsw.pt { height: 10px; border-radius: 999px; }
+  .lsw.bounds { background: transparent; box-shadow: inset 0 0 0 1.5px #475569; }
   .lsw.gap { background: repeating-linear-gradient(45deg, #94a3b8 0 2px, transparent 2px 5px); box-shadow: inset 0 0 0 1px #64748b; }
   .st { font: 500 10px var(--mono); padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex: none; }
   .st.real { background: #dcfce7; color: #166534; }
@@ -336,7 +337,7 @@
     <button class="btn" id="btn-reset">All years</button>
     <span class="help">Drag across the timeline to choose years.</span>
     <span>Showing <span class="range" id="range-label"></span></span>
-    <span class="build" title="Version of this page">v6.1 Dec · MapLibre</span>
+    <span class="build" title="Version of this page">v7 Dec · MapLibre</span>
   </div>
   <svg id="tl" role="img" aria-label="Timeline of records"></svg>
 </section>
@@ -755,6 +756,7 @@ function layerColorExpr(L) {
 }
 function swatch(L) {
   if (L.kind === "gap") return '<span class="lsw gap"></span>';
+  if (L.kind === "boundaries") return '<span class="lsw bounds"></span>';
   if (!L.colors.length) return '<span class="lsw" style="background:#fb923c"></span>';
   const cs = L.colors.map(c => c[1]);
   const bg = L.color_kind === "ramp" ? `linear-gradient(90deg,${cs.join(",")})` : `linear-gradient(90deg,${[...cs].reverse().join(",")})`;
@@ -784,6 +786,10 @@ function addLayerStyle(L, source) {
       "circle-color": layerColorExpr(L),
       "circle-radius": field ? ["interpolate", ["linear"], ["zoom"], 3, 2.5, 9, bySize] : 5,
       "circle-stroke-color": "#ffffff", "circle-stroke-width": 1, "circle-opacity": 0.9 } }, below);
+  } else if (L.kind === "boundaries") {      // outlines only; the faint fill makes the area clickable
+    m.addLayer({ id: source + "-fill", type: "fill", source, paint: { "fill-color": "#64748b", "fill-opacity": 0.03 } }, below);
+    m.addLayer({ id: source + "-line", type: "line", source, paint: {
+      "line-color": "#475569", "line-opacity": 0.7, "line-width": ["interpolate", ["linear"], ["zoom"], 2, 0.6, 8, 1.6] } }, below);
   } else if (L.kind === "gap") {
     m.addLayer({ id: source + "-fill", type: "fill", source, paint: { "fill-pattern": "hatch", "fill-opacity": 0.8 } }, below);
     m.addLayer({ id: source + "-line", type: "line", source, paint: {
@@ -852,7 +858,7 @@ function updateSynMarkers() {
   if (!m) return;
   const zoom = m.getZoom(), c = m.getCenter();
   for (const L of layersMeta.layers) {
-    if (L.status !== "synthetic" || !L.labels || !L.labels.length) continue;
+    if ((L.status !== "synthetic" && L.kind !== "gap") || !L.labels || !L.labels.length) continue;
     if (!G.synMarkers.has(L.id)) G.synMarkers.set(L.id, L.labels.map(([lon, lat]) => createSynTag(L, lon, lat)));
     for (const tag of G.synMarkers.get(L.id)) {
       const behind = isGlobe() && angularDist(c.lng, c.lat, tag.lon, tag.lat) > 80;
@@ -908,7 +914,7 @@ function areaPopup(L, feature, lngLat) {
   const rows = Object.entries(feature.properties).filter(([k, v]) => k !== "synthetic" && v !== null && v !== "")
     .map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join("");
   let warning = "";
-  if (L.status === "synthetic") {
+  if (L.status === "synthetic" || L.kind === "gap") {
     warning = `<div class="pp-warn">${L.kind === "gap"
       ? "Outline drawn by the project: there is no public data for this area."
       : "SYNTHETIC placeholder: invented values, not real data."}</div>`;
@@ -1071,11 +1077,11 @@ function layerInfoHtml(L) {
   const lines = [];
   if (L.status === "synthetic") lines.push('<p class="warn">Placeholder with invented values. Replace it with real data before using it for analysis.</p>');
   if (L.status === "error") lines.push('<p class="warn">The layer file has a problem and is left off the map. See the build summary on GitHub.</p>');
-  if (L.what_to_get) lines.push(`<p><b>Needed:</b> ${esc(L.what_to_get)}</p>`);
-  if (L.real_source) lines.push(`<p><b>Where to get it:</b> ${esc(L.real_source)}</p>`);
+  if (L.what_to_get && L.status !== "real") lines.push(`<p><b>Needed:</b> ${esc(L.what_to_get)}</p>`);
+  if (L.real_source) lines.push(`<p><b>${L.status === "real" ? "Source" : "Where to get it"}:</b> ${esc(L.real_source)}</p>`);
   if (L.required_fields.length) lines.push(`<p><b>Columns:</b> ${L.required_fields.map(f => `<code>${esc(f)}</code>`).join(" ")}</p>`);
   if (L.licence) lines.push(`<p><b>Licence:</b> ${esc(L.licence)}</p>`);
-  lines.push(`<p class="muted">File: <code>layers/${esc(L.id)}.geojson</code> (GeoJSON, EPSG:4326)${L.features ? ` · ${L.features} features` : ""}</p>`);
+  if (L.features) lines.push(`<p class="muted">${L.features} features</p>`);
   return `<div class="linfo">${lines.join("")}</div>`;
 }
 

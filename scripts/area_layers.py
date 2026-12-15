@@ -1,38 +1,37 @@
 """
 area_layers.py - the spatial (GIS) layers: contamination zones, sampling points, population grids.
 
-The layers live in the repository's layers/ folder, one GeoJSON file each, listed in
-layers/layers.csv (the catalog). Researchers prepare them in QGIS and export them as GeoJSON
-in EPSG:4326 (longitude/latitude). Each run:
+The layers are listed in the sheet's Layers tab, one row each (layers/layers.csv is used only if the
+sheet has no Layers tab). Each row says where the data comes from: a download link, a file in the
+shared Drive folder, or a file in this repository (layer_sources.py reads and converts them).
+Each run:
 
-  1. checks every layer against its row in the catalog (file, geometry type, required columns,
-     coordinates in longitude/latitude). A layer with a problem is left off the map with a
-     warning; it never stops the map from publishing.
+  1. reads every layer and checks it against its row (shape type, required columns). A layer with a
+     problem is left off the map, and its row in the Layers tab says why; it never stops the map.
   2. works out which places (from Página1 and the Relationships tab) fall inside or near which
      layers: the spatial join. Results go to the graph as
         (:Site)-[:WITHIN | :NEAR {features, km, summary}]->(:AreaLayer)
      and to the map, where a place's panel lists them.
   3. writes the layers and a manifest (layers.json) for the map.
 
-Status in the catalog:
+Status:
   real       real data, shown as is
   synthetic  a placeholder with invented values (made by make_synthetic_layers.py); shown with a
              SYNTHETIC label so nobody mistakes it for data
-  missing    no file yet; listed on the map as "needed" with where to get it
-
-No extra packages: plain Python, so the build stays simple.
+  needed     no data yet; listed on the map as "Needed" with where to get it ("missing" also works)
 """
 from __future__ import annotations
 
 import csv
-import json
 import math
+from datetime import date
 from pathlib import Path
 
+import layer_sources
 from places import public_point
 
 STATUSES = {"real", "synthetic", "missing"}
-KINDS = {"zones", "points", "grid", "gap"}
+KINDS = {"zones", "points", "grid", "gap", "boundaries"}
 GEOMS = {"Polygon": {"Polygon", "MultiPolygon"}, "Point": {"Point", "MultiPoint"}}
 # How far from a place's point to look, by kind of place. A country's centre says little, so only "inside" counts.
 RADIUS_KM = {"country": 0, "region": 35, "city": 6, "town": 6}
@@ -40,11 +39,38 @@ RADIUS_OTHER_KM = 3
 
 
 # ---------- catalog ----------
-def load_catalog(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        rows = [{k.strip(): (v or "").strip() for k, v in r.items() if k} for r in csv.DictReader(f)]
+SHEET_COLUMNS = {   # Layers tab header -> internal key
+    "layer id": "id", "title": "title", "status": "status", "kind": "kind", "source": "source",
+    "keep only": "keep_only", "rename columns": "rename", "coordinate system": "crs",
+    "colour by": "value_field", "color by": "value_field", "colours": "colors", "colors": "colors",
+    "unit": "unit", "show at start": "show_at_start", "required columns": "required_fields",
+    "where it comes from": "real_source", "what's needed": "what_to_get", "licence": "licence", "license": "licence",
+}
+
+
+def normalize(raw: dict, row_number: int | None = None) -> dict:
+    """A Layers-tab row (or a layers.csv row) -> the keys the rest of this file uses."""
+    row = {}
+    for k, v in raw.items():
+        key = SHEET_COLUMNS.get(str(k).strip().casefold(), str(k).strip())
+        row[key] = str(v or "").strip()
+    if not row.get("source") and row.get("file"):          # layers.csv names a file in layers/
+        row["source"] = "layers/" + row["file"]
+    status = row.get("status", "").lower()
+    row["status"] = "missing" if status == "needed" else status
+    row["_row"] = row_number
+    return row
+
+
+def load_catalog(sheet_rows: list[dict] | None, csv_path: Path) -> list[dict]:
+    """Layers from the sheet's Layers tab (row numbers kept, for writing results back), else layers.csv."""
+    if sheet_rows is not None:
+        rows = [normalize(r, i) for i, r in enumerate(sheet_rows, start=2)]
+    elif csv_path.exists():
+        with csv_path.open(encoding="utf-8-sig", newline="") as f:
+            rows = [normalize(r) for r in csv.DictReader(f)]
+    else:
+        rows = []
     return [r for r in rows if r.get("id")]
 
 
@@ -138,56 +164,52 @@ def _required_columns(row: dict) -> list[str]:
     return cols
 
 
-def _read_geojson(row: dict, folder: Path) -> tuple[list[dict] | None, str | None]:
-    """The layer file's features, or (None, the problem)."""
-    lid, file = row["id"], row.get("file", "")
-    path = folder / file
-    if not file or not path.exists():
-        return None, f"Layer '{lid}': file layers/{file or '?'} not found. Add it, or set its status to missing."
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception as e:
-        return None, f"Layer '{lid}': layers/{file} is not valid GeoJSON ({e}). Export it again from QGIS as GeoJSON."
-    features = data.get("features") if isinstance(data, dict) else None
-    if not isinstance(features, list) or not features:
-        return None, f"Layer '{lid}': layers/{file} has no features."
-    return features, None
+def _shape_of(features: list[dict]) -> str:
+    points = sum(1 for f in features if f["geometry"]["type"] in GEOMS["Point"])
+    return "Point" if points > len(features) / 2 else "Polygon"
 
 
-def check(row: dict, folder: Path) -> tuple[dict | None, list[str]]:
-    """Read and check one layer against its catalog row. Returns (GeoJSON or None, problems)."""
+def check(row: dict, root: Path, drive) -> tuple[dict | None, list[str], list[str]]:
+    """Read and check one layer. Returns (GeoJSON or None, problems, notes for the Check result column)."""
     lid, problems = row["id"], []
-    status, kind, geom = row.get("status", "").lower(), row.get("kind", "").lower(), row.get("geometry", "")
+    status, kind = row.get("status", "").lower(), row.get("kind", "").lower()
     if status not in STATUSES:
-        return None, [f"Layer '{lid}': status must be real, synthetic or missing (not '{row.get('status')}')."]
+        return None, [f"Layer '{lid}': status must be real, synthetic or needed (not '{row.get('status')}')."], []
     if kind not in KINDS:
-        problems.append(f"Layer '{lid}': kind should be zones, points, grid or gap (not '{row.get('kind')}').")
-    if geom not in GEOMS:
-        return None, [f"Layer '{lid}': geometry must be Polygon or Point (not '{geom}')."]
+        problems.append(f"Layer '{lid}': kind should be zones, points, grid, boundaries or gap (not '{row.get('kind')}').")
     if status == "missing":
-        return None, problems
+        return None, problems, []
+    if not row.get("source"):
+        return None, [f"Layer '{lid}': no Source. Paste a download link, drive:<file name>, or set Status to needed."], []
+    try:
+        features, notes = layer_sources.load(row, root, drive)
+    except layer_sources.SourceError as e:
+        return None, [f"Layer '{lid}': {e}"], []
+    except Exception as e:                         # an unreadable file: report it, never stop the map
+        return None, [f"Layer '{lid}': couldn't read the data ({type(e).__name__}: {e})."], []
+    if not features:
+        return None, [f"Layer '{lid}': no features" + (" left after Keep only." if row.get("keep_only") else ".")], notes
+    problems += [f"Layer '{lid}': {n}" for n in notes if n.startswith("Rename columns")]
+    notes = [n for n in notes if not n.startswith("Rename columns")]
 
-    features, problem = _read_geojson(row, folder)
-    if problem:
-        return None, [problem]
-
-    keep = [f for f in features if (f.get("geometry") or {}).get("type") in GEOMS[geom]]
-    if any(abs(p[0]) > 180 or abs(p[1]) > 90 for f in keep for p in _points(f["geometry"])):
-        return None, [f"Layer '{lid}': coordinates are not longitude/latitude. In QGIS, export it with CRS EPSG:4326 (WGS 84)."]
+    geom = row.get("geometry") or _shape_of(features)
+    row["geometry"] = geom
+    keep = [f for f in features if (f.get("geometry") or {}).get("type") in GEOMS.get(geom, ())]
     if len(keep) < len(features):
-        problems.append(f"Layer '{lid}': {len(features) - len(keep)} feature(s) are not {geom}s and were left out.")
+        problems.append(f"Layer '{lid}': {len(features) - len(keep)} feature(s) are not {geom.lower()}s and were left out.")
     for col in _required_columns(row):
         empty = sum(1 for f in keep if (f.get("properties") or {}).get(col) in (None, ""))
         if empty:
             problems.append(f"Layer '{lid}': column '{col}' is empty or missing in {empty} feature(s).")
-    if status == "real" and any((f.get("properties") or {}).get("synthetic") for f in keep):
-        problems.append(f"Layer '{lid}' is marked real but its features still say synthetic: true. "
-                        "Check that the real file replaced the placeholder.")
+    if status == "real" and any((f.get("properties") or {}).get("synthetic") is True for f in keep):
+        problems.append(f"Layer '{lid}' is marked real but its features still say synthetic: true.")
 
-    # The catalog, not the file, decides whether a layer is synthetic; the map labels it from this flag.
+    columns = ", ".join([k for k in (keep[0].get("properties") or {}) if k != "synthetic"][:12]) if keep else ""
+    notes.append(f"columns: {columns}" if columns else "no columns")
+    # The Status column, not the file, decides whether a layer is synthetic; the map labels it from this flag.
     out = [{"type": "Feature", "geometry": f["geometry"],
             "properties": {**(f.get("properties") or {}), "synthetic": status == "synthetic"}} for f in keep]
-    return {"type": "FeatureCollection", "features": out}, problems
+    return {"type": "FeatureCollection", "features": out}, problems, notes
 
 
 # ---------- spatial join ----------
@@ -197,6 +219,10 @@ def summarize(row: dict, features: list[dict]) -> str:
     color_kind, stops = parse_colors(row.get("colors", ""))
     if row.get("kind") == "gap":
         return (features[0]["properties"].get("reason") or "No public data") if features else ""
+    if row.get("kind") == "boundaries":               # the names of the areas the place is in
+        names = [str(f["properties"].get(field) or f["properties"].get("shapeName") or f["properties"].get("name") or "")
+                 for f in features]
+        return ", ".join(n for n in names if n)[:120] or f"{len(features)} area(s)"
     values = [f["properties"].get(field) for f in features if field and f["properties"].get(field) not in (None, "")]
     if not values:
         return f"{len(features)} feature(s)"
@@ -229,14 +255,15 @@ def join(sites: dict, layers: list[tuple[dict, dict]]) -> dict[str, list[dict]]:
         hits = []
         for row, data in layers:
             inside = [f for f in data["features"] if contains(f["geometry"], lon, lat)]
-            distances = [(nearest_km(f["geometry"], lon, lat), f) for f in data["features"]] if radius else []
-            near = [f for d, f in distances if d <= radius]
+            reach = radius if row.get("kind") != "boundaries" else 0     # a boundary counts only if inside it
+            distances = [(nearest_km(f["geometry"], lon, lat), f) for f in data["features"]] if reach else []
+            near = [f for d, f in distances if d <= reach]
             if not inside and not near:
                 continue
             features = near or inside          # for a region: everything within reach, not just one cell
             hits.append({"layer": row["id"], "title": row["title"], "status": row["status"].lower(),
                          "match": "within" if inside else "near",
-                         "km": None if inside else round(min(d for d, _ in distances if d <= radius), 1),
+                         "km": None if inside else round(min(d for d, _ in distances if d <= reach), 1),
                          "features": len(features), "summary": summarize(row, features)})
         if hits:
             out[name] = hits
@@ -248,7 +275,8 @@ def _manifest_entry(row: dict) -> dict:
     """What the map needs to know about a layer, whether or not it has data."""
     color_kind, stops = parse_colors(row.get("colors", ""))
     return {"id": row["id"], "title": row["title"], "status": row.get("status", "").lower(),
-            "kind": row.get("kind", "").lower(), "geometry": row.get("geometry"),
+            "kind": row.get("kind", "").lower(),
+            "geometry": row.get("geometry") or ("Point" if row.get("kind", "").lower() == "points" else "Polygon"),
             "value_field": row.get("value_field") or None, "unit": row.get("unit") or "",
             "color_kind": color_kind, "colors": stops,
             "show": row.get("show_at_start", "").lower() in ("yes", "y", "true", "1"),
@@ -257,11 +285,13 @@ def _manifest_entry(row: dict) -> dict:
             "licence": row.get("licence", ""), "file": None, "features": 0, "bbox": None, "labels": []}
 
 
-def build(folder: Path, sites: dict) -> tuple[dict, dict, dict, list[str]]:
-    """Returns (files for site/data/layers/, manifest for layers.json, areas per place, warnings)."""
-    files, manifest, usable, warnings = {}, [], [], []
-    for row in load_catalog(folder / "layers.csv"):
-        data, problems = check(row, folder)
+def build(root: Path, sites: dict, sheet_rows: list[dict] | None = None, drive=None):
+    """Returns (files for site/data/layers/, manifest for layers.json, areas per place, warnings,
+    results per sheet row for the Layers tab's Check result column)."""
+    files, manifest, usable, warnings, results = {}, [], [], [], {}
+    today = date.today().isoformat()
+    for row in load_catalog(sheet_rows, root / "layers" / "layers.csv"):
+        data, problems, notes = check(row, root, drive)
         warnings += problems
         entry = _manifest_entry(row)
         if data is not None:
@@ -272,5 +302,15 @@ def build(folder: Path, sites: dict) -> tuple[dict, dict, dict, list[str]]:
         elif entry["status"] != "missing":
             entry["status"] = "error"              # listed on the map, but left off it
         manifest.append(entry)
+        if row.get("_row"):
+            if data is None and entry["status"] == "error":
+                head = "FIX: " + " ".join(p.split(": ", 1)[-1] for p in problems)
+            elif data is None:
+                head = "Needed: no data yet"
+            else:
+                n = len(data["features"])
+                head = f"OK: {n} feature{'' if n == 1 else 's'} on the map" + (
+                    ". Check: " + " ".join(p.split(": ", 1)[-1] for p in problems) if problems else "")
+            results[row["_row"]] = f"{head} ({'; '.join(notes)}) · {today}" if notes else f"{head} · {today}"
     counts = {s: sum(1 for m in manifest if m["status"] == s) for s in ("real", "synthetic", "missing", "error")}
-    return files, {"layers": manifest, "counts": counts}, join(sites, usable), warnings
+    return files, {"layers": manifest, "counts": counts}, join(sites, usable), warnings, results

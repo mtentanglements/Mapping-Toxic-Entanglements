@@ -31,7 +31,7 @@ layers/ (repo) GeoJSON from QGIS ──────▶   (area_layers.py, plain 
 | `connections.geojson` | Undirected lines between places named in the same record (co-occurrence) |
 | `pathways.geojson` | Directed, typed, dated legs from the Relationships tab |
 | `meta.json` | Build time, counts, year range, route names, number of synthetic layers |
-| `layers.json` | The layer catalog for the map: status (real / synthetic / missing), colours, extent, where the real data comes from |
+| `layers.json` | The layer catalog for the map (from the sheet's Layers tab): status (real / synthetic / missing), colours, extent, where the real data comes from |
 | `layers/<id>.geojson` | Each area layer that passed its checks (every feature carries `synthetic: true/false`) |
 | `land.geojson`, `countries.geojson` | Backup basemap (Natural Earth 1:50m via world-atlas), only drawn if OpenFreeMap can't be reached |
 
@@ -112,7 +112,7 @@ One file, plain JavaScript, with **MapLibre GL JS 5** (loaded from the jsDelivr 
 
 **ADR-10: MapLibre GL JS with an OpenFreeMap basemap (v6, December 2026).** The PI's brief names Leaflet or MapLibre. MapLibre was chosen because it does globe and flat views, vector and raster layers, and data-driven styling in one open-source library. OpenFreeMap needs no account or key and has no usage limits, but it is a donation-run service. The page falls back to a plain Natural Earth basemap if it is down. To self-host later, a Protomaps PMTiles file on GitHub Pages works with the same page.
 
-**ADR-11: Area layers are GeoJSON files in the repository, joined in plain Python.** QGIS exports GeoJSON directly, GitHub shows changes to it, and the browser reads it without conversion. The spatial join (point in polygon, distance) is about 200 lines of Python with no GIS packages, so the nightly build stays quick and has nothing to break. *Revisit when* a layer passes about 20 MB, needs real polygon overlays (area of overlap, buffers), or rasters arrive. Then add geopandas/shapely to the build and PMTiles for the map, still without a database (see roadmap step 4 on PostGIS).
+**ADR-11: Layers listed in the sheet, fetched and converted by the build.** Researchers add a row to the Layers tab with a link or a Drive file; the nightly build downloads it, reads GeoJSON / shapefile / GeoPackage / CSV / KML in plain Python, converts coordinates (pyproj, with built-in UTM, Lambert-93 and Web Mercator as a fallback), applies Keep only and Rename columns, checks it and writes the result back to the row. This keeps conversion out of people's hands and out of QGIS except for tracing scanned maps. *Revisit when* a layer passes about 20 MB on the map, needs polygon overlays (area of overlap, buffers), or rasters arrive: then add geopandas/shapely and PMTiles, still without a database.
 
 **ADR-12: Synthetic placeholders, always labelled.** Missing spatial data is replaced by invented layers with the same files and columns as the real ones, so the platform, graph and map can be built and tested now and researchers can see exactly what to deliver. The catalog, not the file, decides the status. A synthetic layer is labelled on the map, in place panels, in the graph (`AreaLayer.status`) and in the run summary. `make_synthetic_layers.py` never overwrites a layer marked real.
 

@@ -1,5 +1,15 @@
 # Changes
 
+## v7 (December 2026): layers from the sheet
+
+- **Layers tab in the sheet** replaces `layers/layers.csv`. Each row points to a download link, a data.gouv.fr dataset page, a file in the shared Drive folder (`drive:<name>`) or a repository file; several sources can be joined with ` | `.
+- **The build downloads and converts** GeoJSON, zipped shapefiles, GeoPackage, CSV (latitude/longitude, or INSEE grid-cell IDs) and KML, from any coordinate system, with optional Keep only and Rename columns. No one converts files by hand any more.
+- **Check result (automatic)** column written next to every row of Página1, Relationships and Layers on every run, including runs that stop.
+- **Real layers:** Guadeloupe chlordecone zones (DEAL Guadeloupe, 2005), Martinique population (INSEE 200 m grid) and administrative boundaries (geoBoundaries). The Antilles soil placeholder now covers Martinique only; the Cameroon gap is a real "no public data" outline, no longer counted as synthetic.
+- **New layer kind `boundaries`** (outlines only).
+- **Map page (v6.1):** collapsed panels shrink to their title, the Pathways switch stays in place while the evidence views scroll, larger collapse arrows, opens on All time.
+- New Python packages for the build: `pyproj` (coordinate systems) and `requests`.
+
 ## v6 (December 2026): MapLibre and area layers
 
 - **Map engine:** the custom canvas renderer is replaced by MapLibre GL JS 5 (globe and flat views) with an OpenFreeMap basemap, plus a plain Natural Earth backup if the tiles can't load. The panels, timeline, evidence views and pathway navigator work as before.

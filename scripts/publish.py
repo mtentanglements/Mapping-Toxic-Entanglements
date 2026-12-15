@@ -5,9 +5,12 @@ publish.py - the whole pipeline in one command: sheet -> graph -> public map.
   1. Read Página1 and check every row; any problem stops the run and names the row to fix
   2. Look up new place names and add them to the Places tab
   3. Read the Relationships tab (pathway legs); problems there are warnings, not stops
-  4. Check the area layers in layers/ and work out which places fall in which zones
+  4. Read the area layers listed in the Layers tab (download, convert, check) and work out which
+     places fall in which zones
   5. Update the Neo4j graph (if it can't be reached, the map is built from the sheet instead)
   6. Write the public map files, the layers and the map page into site/
+  7. Write a "Check result" next to every row of Página1, Relationships and Layers, so the team
+     sees what to fix without opening GitHub (this happens even when the run stops)
 
 On GitHub this runs from .github/workflows/publish-map.yml, which then puts site/ online.
 
@@ -20,8 +23,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
+from collections import defaultdict
+from datetime import date
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,6 +35,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import area_layers  # noqa: E402
+import layer_sources  # noqa: E402
 import map_files  # noqa: E402
 import pagina1  # noqa: E402
 import places  # noqa: E402
@@ -78,12 +85,64 @@ class Report:
         sys.exit(1)
 
 
+# ---------- check results written back to the sheet ----------
+CHECK_COLUMN = "Check result (automatic)"
+
+
+class Feedback:
+    """Messages per tab and sheet row; written to each tab's Check result column at the end of the run."""
+    def __init__(self):
+        self.rows: dict[str, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
+        self.ready: dict[str, dict[int, str]] = {}           # tabs whose texts are already final (Layers)
+
+    def add(self, tab: str, row: int, message: str) -> None:
+        self.rows[tab][row].append(message)
+
+    def write(self, source, tabs: list[str]) -> None:
+        today = date.today().isoformat()
+        for tab in tabs:
+            if tab in self.ready:
+                texts = self.ready[tab]
+            else:
+                texts = {}
+                for row, msgs in self.rows.get(tab, {}).items():
+                    fixes = [m for m in msgs if not m.startswith("Note:")]
+                    notes = [m[5:].strip().rstrip(".") for m in msgs if m.startswith("Note:")]
+                    head = "FIX: " + " | ".join(fixes) if fixes else "OK"
+                    texts[row] = head + (f" (note: {'; '.join(notes)})" if notes else "") + f" · {today}"
+            try:
+                source.write_results(tab, CHECK_COLUMN, texts, default=f"OK · {today}")
+            except Exception as e:                       # never let feedback break a run
+                print(f"NOTE  Couldn't write check results to the {tab} tab ({e}).")
+
+
+def rows_for_message(message: str, id_rows: dict[str, int], node_rows: list[tuple[int, str]]) -> list[int]:
+    """Which sheet rows a Página1 message is about: by record ID, by 'row N', or by a place name."""
+    m = re.match(r"\s*(MTE-[A-Za-z]{2}-\d{3})\b", message)
+    if m and m.group(1).upper() in id_rows:
+        return [id_rows[m.group(1).upper()]]
+    m = re.match(r"\s*row (\d+)\b", message, re.I)
+    if m:
+        return [int(m.group(1))]
+    m = re.search(r"[Pp]lace '([^']+)'", message)
+    if m:
+        name = m.group(1).casefold()
+        return [r for r, nodes in node_rows if name in [n.strip().casefold() for n in nodes.split(";")]]
+    return []
+
+
+def _after_tag(message: str) -> str:
+    """'MTE-BR-001: could not read the date' -> 'could not read the date'."""
+    return re.sub(r"^\s*(MTE-[A-Za-z]{2}-\d{3}|row \d+)\s*[:,]\s*", "", message, flags=re.I)
+
+
 # ---------- inputs ----------
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Publish the map from the sheet")
     p.add_argument("--csv", type=Path, help="read Página1 from a CSV file instead of Google")
     p.add_argument("--places", type=Path, default=ROOT / "places.csv", help="Places file used with --csv")
     p.add_argument("--relationships", type=Path, help="Relationships tab as a CSV file, used with --csv")
+    p.add_argument("--layers", type=Path, help="Layers tab as a CSV file, used with --csv")
     p.add_argument("--no-graph", action="store_true", help="skip Neo4j and build the map from the sheet")
     p.add_argument("--out", type=Path, default=ROOT / "site")
     p.add_argument("--lookup-file", type=Path, help=argparse.SUPPRESS)   # canned place lookups, for tests
@@ -95,7 +154,8 @@ def open_source(args, config):
     from sheet_io import GoogleSheet, LocalFiles
 
     if args.csv:
-        tabs = {config["relationships_tab"]: args.relationships} if args.relationships else {}
+        tabs = {config["relationships_tab"]: args.relationships, config["layers_tab"]: args.layers}
+        tabs = {k: v for k, v in tabs.items() if v}
         return LocalFiles(args.csv, args.places, tabs)
     key = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
     if not key:
@@ -112,10 +172,21 @@ def place_lookup(args):
 
 
 # ---------- steps ----------
-def read_records(source, config, book, lookup, report) -> tuple[list[dict], list[str]]:
+def read_records(source, config, book, lookup, report, feedback) -> tuple[list[dict], list[str]]:
     """Steps 1-2: Página1 rows -> records with their places. Stops the run on any problem."""
     guide = load_guide(HERE / "mte_column_guide.csv")
     header, raw = source.read_data()
+    tab = config["data_tab"]
+    id_col = next((h for h in header if h.strip().casefold() == "id"), "ID")
+    node_col = next((h for h in header if h.strip().casefold() == "node"), "Node")
+    id_rows = {(r.get(id_col) or "").strip().upper(): i for i, r in enumerate(raw, start=2) if (r.get(id_col) or "").strip()}
+    node_rows = [(i, r.get(node_col) or "") for i, r in enumerate(raw, start=2)]
+
+    def tell(messages: list[str], note: bool = False) -> None:
+        for msg in messages:
+            for row in rows_for_message(msg, id_rows, node_rows):
+                feedback.add(tab, row, ("Note: " if note else "") + _after_tag(msg))
+
     if not pagina1.is_pagina1(header):
         sys.exit(f"The '{config['data_tab']}' tab doesn't look like Página1 (columns: {', '.join(header)}).")
     rows, notes, problems = pagina1.convert(raw, header, guide)
@@ -129,6 +200,8 @@ def read_records(source, config, book, lookup, report) -> tuple[list[dict], list
     place_notes, place_problems = places.resolve(names, book, lookup)
     source.add_places(book.added)          # saved even if the run stops, so lookups aren't repeated
     problems += place_problems
+    tell(problems)
+    tell([n for n in notes if rows_for_message(n, id_rows, node_rows)], note=True)
     if problems:
         report.stop(problems)
     report.section("New places (check that each landed in the right spot)", place_notes,
@@ -138,13 +211,14 @@ def read_records(source, config, book, lookup, report) -> tuple[list[dict], list
     return records, notes
 
 
-def read_pathways(source, config, records, book, lookup, report) -> tuple[list[dict], list[str]]:
+def read_pathways(source, config, records, book, lookup, report, feedback) -> tuple[list[dict], list[str]]:
     """Step 3: Relationships tab -> pathway legs with both ends placed. Problems are warnings."""
     tab = config["relationships_tab"]
     raw = source.read_tab(tab)
     if raw is None:
         report.say(f"No '{tab}' tab yet: the map has no pathways. See the README to add one.")
         return [], []
+    id_rows = {(r.get("ID") or "").strip(): i for i, r in enumerate(raw, start=2) if (r.get("ID") or "").strip()}
 
     legs, warnings = relationships.convert(raw, {r["id"] for r in records})
     already = len(book.added)
@@ -162,18 +236,38 @@ def read_pathways(source, config, records, book, lookup, report) -> tuple[list[d
             continue
         placed.append({**leg, "from_site": a, "to_site": b})
     warnings += problems
+    for w in warnings:
+        m = re.match(r"Relationships row (\d+)", w) or re.match(r"Relationship (\S+) skipped", w)
+        row = (int(m.group(1)) if m.group(1).isdigit() else id_rows.get(m.group(1))) if m else None
+        if row:
+            text = re.sub(r"^Relationships? (row \d+( \([^)]*\))?|\S+)\s*", "", w).lstrip(": ")
+            feedback.add(tab, row, re.sub(r"^skipped:\s*", "not on the map: ", text))
     report.say(f"Read {len(placed)} relationships from {tab}"
                + (f" ({len(warnings)} warning(s), below)." if warnings else "."))
     return placed, warnings
 
 
-def check_layers(records, legs, report):
+def drive_for(config):
+    """Reads files from the shared Drive folder, if one is set up (config.json: drive_folder_id)."""
+    folder, key = config.get("drive_folder_id"), os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if not folder or not key:
+        return None
+    try:
+        return layer_sources.drive_reader(folder, key)
+    except Exception as e:
+        print(f"NOTE  Couldn't connect to the Drive folder ({e}).")
+        return None
+
+
+def check_layers(source, config, records, legs, report, feedback):
     """Step 4: area layers and the spatial join, for every place on the map."""
     places_now = {s["name"]: s for rec in records for s in rec["sites"]}
     for leg in legs:
         for end in (leg["from_site"], leg["to_site"]):
             places_now.setdefault(end["name"], end)
-    layer_files, layer_meta, areas, warnings = area_layers.build(ROOT / "layers", places_now)
+    sheet_rows = source.read_tab(config["layers_tab"])
+    layer_files, layer_meta, areas, warnings, results = area_layers.build(ROOT, places_now, sheet_rows, drive_for(config))
+    feedback.ready[config["layers_tab"]] = results
     c = layer_meta["counts"]
     report.say(f"Area layers: {c['real']} real, {c['synthetic']} synthetic placeholder(s), {c['missing']} still needed"
                + (f", {c['error']} left off the map (see below)" if c["error"] else "")
@@ -258,14 +352,22 @@ def main() -> None:
     args = parse_args()
     config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     config.setdefault("relationships_tab", "Relationships")
-    report = Report()
+    config.setdefault("layers_tab", "Layers")
+    report, feedback = Report(), Feedback()
     source = open_source(args, config)
+    try:
+        run(args, config, source, report, feedback)
+    finally:                                   # even when the run stops on a problem in the sheet
+        feedback.write(source, [config["data_tab"], config["relationships_tab"], config["layers_tab"]])
+
+
+def run(args, config, source, report, feedback) -> None:
     book = places.PlaceBook(source.read_places())
     lookup = place_lookup(args)
 
-    records, notes = read_records(source, config, book, lookup, report)
-    legs, leg_warnings = read_pathways(source, config, records, book, lookup, report)
-    layer_files, layer_meta, areas, layer_warnings = check_layers(records, legs, report)
+    records, notes = read_records(source, config, book, lookup, report, feedback)
+    legs, leg_warnings = read_pathways(source, config, records, book, lookup, report, feedback)
+    layer_files, layer_meta, areas, layer_warnings = check_layers(source, config, records, legs, report, feedback)
 
     pdfs = {f.name for f in (ROOT / "files").glob("*.pdf")}
     docs, sites = sync_graph(args, records, legs, layer_meta, areas, pdfs, report)

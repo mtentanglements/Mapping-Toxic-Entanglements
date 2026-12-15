@@ -1,2 +1,4 @@
 gspread>=6,<7
 neo4j>=5.8,<7
+pyproj>=3.6
+requests>=2.31
