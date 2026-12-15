@@ -6,17 +6,29 @@ The sheet is the source of truth. Each run:
      the Sites (places) it covers and, for regulations, a Regulation node
   2. removes Documents whose row was deleted from the sheet
   3. removes Organizations, Sites and Regulations that no record mentions any more
+  4. replaces the typed links between places from the Relationships tab:
+       (:Site)-[:COMMODITY_CHAIN | REGULATORY_LINK | OWNERSHIP_CHAIN | MIGRATION_PATHWAY {id, ...}]->(:Site)
+     and, for ownership rows that name two actors,
+       (:Organization)-[:OWNS {id}]->(:Organization), each (:Organization)-[:BASED_IN]->(:Site)
+  5. replaces the area layers and the spatial join (from layers/, see area_layers.py):
+       (:AreaLayer {id, title, status, kind, synthetic})
+       (:Site)-[:WITHIN | NEAR {features, km, summary}]->(:AreaLayer)
+     A layer with status 'synthetic' is a placeholder: queries about real exposure should filter
+     on AreaLayer.status = 'real'.
 Nothing in the sheet is ever changed by this.
 """
 from __future__ import annotations
 
+# ---------- setup ----------
 CONSTRAINTS = [
     "CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE",
     "CREATE CONSTRAINT site_name IF NOT EXISTS FOR (s:Site) REQUIRE s.name IS UNIQUE",
     "CREATE CONSTRAINT org_name IF NOT EXISTS FOR (o:Organization) REQUIRE o.name IS UNIQUE",
     "CREATE CONSTRAINT regulation_id IF NOT EXISTS FOR (g:Regulation) REQUIRE g.id IS UNIQUE",
+    "CREATE CONSTRAINT area_layer_id IF NOT EXISTS FOR (a:AreaLayer) REQUIRE a.id IS UNIQUE",
 ]
 
+# ---------- records: one Document per Página1 row, with its creator, places and regulation ----------
 UPSERT_DOCUMENT = """
 MERGE (d:Document {id: $id})
 SET d += $props
@@ -53,16 +65,54 @@ SET r.start_date = $date, r.date_precision = $date_precision, r.certainty = 'doc
     r.category = 'regulation', r.source_ids = [$id], r.review_status = 'approved'
 """
 
+# ---------- pathways: typed links between places, replaced as a whole each run ----------
+REL_TYPES = {"commodity": "COMMODITY_CHAIN", "regulatory": "REGULATORY_LINK",
+             "ownership": "OWNERSHIP_CHAIN", "migration": "MIGRATION_PATHWAY"}
+REL_PROPS = ("id", "route", "type", "what_moved", "actors", "start", "end", "start_year", "end_year", "evidence",
+             "record_ids", "description", "found_by", "reviewed_by", "notes")
+CLEAR_RELS = ("MATCH ()-[r:COMMODITY_CHAIN|REGULATORY_LINK|OWNERSHIP_CHAIN|MIGRATION_PATHWAY|OWNS|BASED_IN]->() "
+              "DELETE r")
+UPSERT_REL = """
+MERGE (a:Site {name: $a.name})
+SET a.site_type = coalesce(a.site_type, $a.site_type), a.lat = coalesce(a.lat, $a.lat), a.lon = coalesce(a.lon, $a.lon)
+MERGE (b:Site {name: $b.name})
+SET b.site_type = coalesce(b.site_type, $b.site_type), b.lat = coalesce(b.lat, $b.lat), b.lon = coalesce(b.lon, $b.lon)
+CREATE (a)-[r:%s]->(b)
+SET r = $props
+"""
+UPSERT_OWNS = """
+MATCH (a:Site {name: $a}), (b:Site {name: $b})
+MERGE (oa:Organization {name: $oa})
+MERGE (ob:Organization {name: $ob})
+MERGE (oa)-[:BASED_IN]->(a)
+MERGE (ob)-[:BASED_IN]->(b)
+CREATE (oa)-[:OWNS {id: $id, start: $start, end: $end, evidence: $evidence, record_ids: $record_ids}]->(ob)
+"""
+
+# ---------- area layers and the spatial join, replaced as a whole each run ----------
+CLEAR_AREAS = "MATCH (a:AreaLayer) DETACH DELETE a"
+UPSERT_LAYER = """
+MERGE (a:AreaLayer {id: $id})
+SET a.title = $title, a.status = $status, a.kind = $kind, a.synthetic = ($status = 'synthetic'),
+    a.real_source = $real_source, a.features = $features
+"""
+UPSERT_AREA = """
+MATCH (s:Site {name: $site}), (a:AreaLayer {id: $layer})
+CREATE (s)-[r:%s]->(a)
+SET r.features = $features, r.km = $km, r.summary = $summary
+"""
+
+# ---------- cleanup and read-back ----------
 CLEANUP = [
     "MATCH (d:Document) WHERE NOT d.id IN $ids DETACH DELETE d",
     "MATCH (g:Regulation) WHERE NOT (g)-[:DOCUMENTED_IN]->() DETACH DELETE g",
     "MATCH (o:Organization) WHERE NOT (o)--() DELETE o",
     "MATCH (s:Site) WHERE NOT (s)--() DELETE s",
 ]
-
-COUNTS = ("MATCH (n) WHERE n:Document OR n:Site OR n:Organization OR n:Regulation "
+COUNTS = ("MATCH (n) WHERE n:Document OR n:Site OR n:Organization OR n:Regulation OR n:AreaLayer "
           "RETURN labels(n)[0] AS label, count(*) AS n ORDER BY label")
-
+COUNT_LINKS = ("MATCH ()-[r:COMMODITY_CHAIN|REGULATORY_LINK|OWNERSHIP_CHAIN|MIGRATION_PATHWAY]->() "
+               "RETURN count(r) AS n")
 DOCS_QUERY = """
 MATCH (d:Document)
 WHERE coalesce(d.needs_scrub, false) = false AND coalesce(d.review_status, 'approved') = 'approved'
@@ -75,34 +125,77 @@ RETURN d AS doc, o.name AS creator, sites,
 SITES_QUERY = "MATCH (s:Site) RETURN s"
 
 
-def sync_and_read(uri: str, user: str, password: str, records: list[dict]) -> tuple[list[dict], dict, dict]:
-    """Write the records to the graph, then read back what the map needs.
+def _write(session, query: str, **params) -> None:
+    session.execute_write(lambda tx: tx.run(query, **params).consume())
+
+
+def _write_records(session, records: list[dict]) -> None:
+    for rec in records:
+        _write(session, UPSERT_DOCUMENT, id=rec["id"], props=rec["props"], creator=rec["creator"], sites=rec["sites"])
+        if rec["regulation"]:
+            p = rec["props"]
+            _write(session, UPSERT_REGULATION, id=rec["id"], title=p["title"], date=p["date"],
+                   date_precision=p["date_precision"], start_year=p["start_year"],
+                   creator=rec["creator"], jurisdiction=rec["jurisdiction"])
+
+
+def _write_pathways(session, legs: list[dict]) -> None:
+    session.run(CLEAR_RELS).consume()
+    for leg in legs:
+        props = {k: leg[k] for k in REL_PROPS if leg.get(k) is not None}
+        _write(session, UPSERT_REL % REL_TYPES[leg["type"]], a=leg["from_site"], b=leg["to_site"], props=props)
+        if leg["type"] == "ownership" and leg.get("actor_from") and leg.get("actor_to"):
+            _write(session, UPSERT_OWNS, a=leg["from_site"]["name"], b=leg["to_site"]["name"],
+                   oa=leg["actor_from"], ob=leg["actor_to"], id=leg["id"], start=leg["start"], end=leg["end"],
+                   evidence=leg["evidence"], record_ids=leg["record_ids"])
+
+
+def _write_areas(session, layer_meta: dict, areas: dict) -> None:
+    session.run(CLEAR_AREAS).consume()
+    for layer in layer_meta.get("layers", []):
+        if layer["status"] in ("real", "synthetic"):          # missing or broken layers have no data
+            _write(session, UPSERT_LAYER, id=layer["id"], title=layer["title"], status=layer["status"],
+                   kind=layer["kind"], real_source=layer["real_source"], features=layer["features"])
+    for site, hits in areas.items():
+        for h in hits:
+            rel_type = "WITHIN" if h["match"] == "within" else "NEAR"
+            _write(session, UPSERT_AREA % rel_type, site=site, layer=h["layer"],
+                   features=h["features"], km=h["km"], summary=h["summary"])
+
+
+def _clean_up_and_count(session, record_ids: list[str]) -> dict:
+    for query in CLEANUP:
+        session.run(query, ids=record_ids).consume()
+    counts = {row["label"]: row["n"] for row in session.run(COUNTS).data()}
+    n_links = session.run(COUNT_LINKS).single()["n"]
+    if n_links:
+        counts["typed links"] = n_links
+    return counts
+
+
+def sync_and_read(uri: str, user: str, password: str, records: list[dict],
+                  legs: list[dict] | None = None, layer_meta: dict | None = None,
+                  areas: dict | None = None) -> tuple[list[dict], dict, dict]:
+    """Write everything to the graph, then read back what the map needs.
     Returns (document rows, sites by name, node counts)."""
+    import os
     from neo4j import GraphDatabase
 
     if not records:
         raise ValueError("no records to import; refusing to empty the graph")
+    db = os.getenv("NEO4J_DATABASE") or None      # newer Aura databases are named after the instance
+
     with GraphDatabase.driver(uri, auth=(user, password)) as driver:
         driver.verify_connectivity()
-        with driver.session() as session:
-            for c in CONSTRAINTS:
-                session.run(c).consume()
-            for rec in records:
-                session.execute_write(lambda tx, r=rec: tx.run(
-                    UPSERT_DOCUMENT, id=r["id"], props=r["props"], creator=r["creator"],
-                    sites=r["sites"]).consume())
-                if rec["regulation"]:
-                    pr = rec["props"]
-                    session.execute_write(lambda tx, r=rec, pr=pr: tx.run(
-                        UPSERT_REGULATION, id=r["id"], title=pr["title"], date=pr["date"],
-                        date_precision=pr["date_precision"], start_year=pr["start_year"],
-                        creator=r["creator"], jurisdiction=r["jurisdiction"]).consume())
-            ids = [r["id"] for r in records]
-            for q in CLEANUP:
-                session.run(q, ids=ids).consume()
-            counts = {c["label"]: c["n"] for c in session.run(COUNTS).data()}
-        docs = [{"doc": dict(r["doc"]), "creator": r["creator"], "sites": r["sites"],
-                 "is_regulation": r["is_regulation"]}
-                for r in driver.execute_query(DOCS_QUERY).records]
-        sites = {dict(r["s"])["name"]: dict(r["s"]) for r in driver.execute_query(SITES_QUERY).records}
+        with driver.session(database=db) as session:
+            for constraint in CONSTRAINTS:
+                session.run(constraint).consume()
+            _write_records(session, records)
+            _write_pathways(session, legs or [])
+            _write_areas(session, layer_meta or {}, areas or {})
+            counts = _clean_up_and_count(session, [r["id"] for r in records])
+
+        docs = [{"doc": dict(r["doc"]), "creator": r["creator"], "sites": r["sites"], "is_regulation": r["is_regulation"]}
+                for r in driver.execute_query(DOCS_QUERY, database_=db).records]
+        sites = {dict(r["s"])["name"]: dict(r["s"]) for r in driver.execute_query(SITES_QUERY, database_=db).records}
     return docs, sites, counts

@@ -37,7 +37,7 @@ class GoogleSheet:
         client = gspread.service_account_from_dict(info)
         try:
             self.book = client.open_by_key(sheet_id)
-        except gspread.exceptions.APIError as e:
+        except (gspread.exceptions.APIError, PermissionError) as e:
             raise SystemExit(f"Couldn't open the Google Sheet ({e}). Check that the sheet is shared with "
                              f"{self.robot} as an Editor, and that the Google Sheets API is enabled.")
         self.data_tab, self.places_tab = data_tab, places_tab
@@ -49,6 +49,14 @@ class GoogleSheet:
         except gspread.exceptions.WorksheetNotFound:
             raise SystemExit(f"The sheet has no tab called '{self.data_tab}'. Rename it back, or change data_tab in config.json.")
         return _records(ws.get_all_values())
+
+    def read_tab(self, name: str) -> list[dict] | None:
+        """Rows of an optional tab, or None if the sheet has no such tab."""
+        import gspread
+        try:
+            return _records(self.book.worksheet(name).get_all_values())[1]
+        except gspread.exceptions.WorksheetNotFound:
+            return None
 
     def _places_ws(self):
         import gspread
@@ -71,8 +79,15 @@ class GoogleSheet:
 
 
 class LocalFiles:
-    def __init__(self, data_csv: Path, places_csv: Path):
-        self.data_csv, self.places_csv = data_csv, places_csv
+    def __init__(self, data_csv: Path, places_csv: Path, tabs: dict[str, Path] | None = None):
+        self.data_csv, self.places_csv, self.tabs = data_csv, places_csv, tabs or {}
+
+    def read_tab(self, name: str) -> list[dict] | None:
+        path = self.tabs.get(name)
+        if not path or not path.exists():
+            return None
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            return _records(list(csv.reader(f)))[1]
 
     def read_data(self) -> tuple[list[str], list[dict]]:
         with self.data_csv.open(encoding="utf-8-sig", newline="") as f:
