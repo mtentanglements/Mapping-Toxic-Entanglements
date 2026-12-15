@@ -52,6 +52,15 @@
   .reg .n { font: 11px var(--mono); color: var(--muted-foreground); }
   .reg[aria-pressed="true"] { background: var(--lumesec); border-color: var(--lumesec); color: #fff; }
   .reg[aria-pressed="true"] .n { color: rgba(255,255,255,.8); }
+  /* Pathways icon: the route draws itself 3 times on load, then again on hover */
+  .reg.paths svg .arc, .reg.paths svg .head { stroke-dasharray: 1; }
+  .reg.paths svg .arc { animation: route-arc 2.4s ease-in-out 3; }
+  .reg.paths svg .head { animation: route-head 2.4s ease-in-out 3; }
+  .reg.paths:hover svg .arc { animation: route-arc 2.4s ease-in-out infinite; }
+  .reg.paths:hover svg .head { animation: route-head 2.4s ease-in-out infinite; }
+  @keyframes route-arc { 0% { stroke-dashoffset: 1; } 55%, 100% { stroke-dashoffset: 0; } }
+  @keyframes route-head { 0%, 50% { stroke-dashoffset: 1; } 75%, 100% { stroke-dashoffset: 0; } }
+  @media (prefers-reduced-motion: reduce) { .reg.paths svg .arc, .reg.paths svg .head { animation: none !important; } }
   .reg:disabled { opacity: .45; cursor: default; }
   .registers .sep { width: 1px; align-self: stretch; background: var(--border); margin: 2px 6px; flex: none; }
   .reg.paths svg { width: 14px; height: 14px; }
@@ -384,7 +393,7 @@ const ICON = {
   pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/></svg>',
   ext: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>',
-  path: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18c4-10 12-10 16-4"/><path d="M15 12l5 2-2 5"/></svg>',
+  path: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="arc" pathLength="1" d="M4 18c4-10 12-10 16-4"/><path class="head" pathLength="1" d="M15 12l5 2-2 5"/></svg>',
   zoom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg>',
 };
 /* evidence views: each record can belong to several. paths = which pathway types the view shows. */
