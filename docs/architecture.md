@@ -100,7 +100,9 @@ One file, plain JavaScript, with **MapLibre GL JS 5** (loaded from the jsDelivr 
 
 **ADR-2: Static site rebuilt nightly, not a live database website.** Free hosting, nothing to keep running for visitors, and the site survives a paused database. *Cost:* changes appear after a run (minutes), not instantly.
 
-**ADR-3: Neo4j for the network.** The project's subject is a network of places, actors, documents and regulations; graph queries (chains, paths, neighbours) are natural there. The free AuraDB tier pauses when idle; the nightly run keeps it awake and the map falls back to the sheet if it is unreachable.
+**ADR-3: Neo4j for the network.** The project's subject is a network of places, actors, documents and regulations; graph queries (chains, paths, neighbours) are natural there. The free AuraDB tier pauses when idle; the nightly run keeps it awake.
+
+**ADR-13: The map is built from the graph (v7.2, December 2026).** The PI's brief makes the graph the platform's core, with the map built on it. Each run writes the sheet into Neo4j, then reads back everything the map draws (records, places, pathway legs, area links) and builds the map files from that. If Neo4j can't be reached, the run still writes Check results to the sheet but does not deploy, so the last good map stays online. Without Neo4j secrets (first setup, or local runs with `--no-graph`) the map is built straight from the sheet. Editing happens only in the sheet: anything changed directly in Neo4j is overwritten by the next run.
 
 **ADR-4: Two kinds of lines.** *Connections* (places named in the same record) are derived automatically and say nothing about direction. *Pathways* (Relationships tab) are researcher judgments: direction, type, movement date, evidence level. Keeping them separate stops co-occurrence from being read as movement.
 

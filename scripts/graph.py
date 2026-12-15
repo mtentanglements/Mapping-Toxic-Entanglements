@@ -1,5 +1,5 @@
 """
-graph.py - keep the Neo4j graph in step with the sheet, and read it back for the map.
+graph.py - keep the Neo4j graph in step with the sheet; the map is then built from the graph.
 
 The sheet is the source of truth. Each run:
   1. creates or updates a Document for every row (matched by ID), with its Organization (creator),
@@ -15,7 +15,8 @@ The sheet is the source of truth. Each run:
        (:Site)-[:WITHIN | NEAR {features, km, summary}]->(:AreaLayer)
      A layer with status 'synthetic' is a placeholder: queries about real exposure should filter
      on AreaLayer.status = 'real'.
-Nothing in the sheet is ever changed by this.
+After writing, everything the map draws (records, places, pathway legs, area links) is read back from
+the graph, so the public map always shows what is in Neo4j. Nothing in the sheet is ever changed by this.
 """
 from __future__ import annotations
 
@@ -123,6 +124,15 @@ RETURN d AS doc, o.name AS creator, sites,
        EXISTS { MATCH (:Regulation {id: d.id}) } AS is_regulation
 """
 SITES_QUERY = "MATCH (s:Site) RETURN s"
+PATHS_QUERY = """
+MATCH (a:Site)-[r:COMMODITY_CHAIN|REGULATORY_LINK|OWNERSHIP_CHAIN|MIGRATION_PATHWAY]->(b:Site)
+RETURN properties(r) AS props, a, b
+"""
+AREAS_QUERY = """
+MATCH (s:Site)-[r:WITHIN|NEAR]->(l:AreaLayer)
+RETURN s.name AS site, l.id AS layer, l.title AS title, l.status AS status, type(r) AS rel,
+       r.km AS km, r.features AS features, r.summary AS summary
+"""
 
 
 def _write(session, query: str, **params) -> None:
@@ -153,7 +163,7 @@ def _write_pathways(session, legs: list[dict]) -> None:
 def _write_areas(session, layer_meta: dict, areas: dict) -> None:
     session.run(CLEAR_AREAS).consume()
     for layer in layer_meta.get("layers", []):
-        if layer["status"] in ("real", "synthetic"):          # missing or broken layers have no data
+        if layer["status"] in ("real", "inferred", "synthetic"):   # missing or broken layers have no data
             _write(session, UPSERT_LAYER, id=layer["id"], title=layer["title"], status=layer["status"],
                    kind=layer["kind"], real_source=layer["real_source"], features=layer["features"])
     for site, hits in areas.items():
@@ -173,11 +183,30 @@ def _clean_up_and_count(session, record_ids: list[str]) -> dict:
     return counts
 
 
+def _read_legs(driver, db) -> list[dict]:
+    return [{**r["props"], "from_site": dict(r["a"]), "to_site": dict(r["b"])}
+            for r in driver.execute_query(PATHS_QUERY, database_=db).records]
+
+
+def _read_areas(driver, db, layer_order: list[str]) -> dict:
+    """Area links per place, in the Layers tab's order (as the map lists them)."""
+    rank = {lid: i for i, lid in enumerate(layer_order)}
+    out: dict[str, list[dict]] = {}
+    for r in driver.execute_query(AREAS_QUERY, database_=db).records:
+        out.setdefault(r["site"], []).append({
+            "layer": r["layer"], "title": r["title"], "status": r["status"],
+            "match": "within" if r["rel"] == "WITHIN" else "near",
+            "km": r["km"], "features": r["features"], "summary": r["summary"]})
+    for hits in out.values():
+        hits.sort(key=lambda h: rank.get(h["layer"], len(rank)))
+    return out
+
+
 def sync_and_read(uri: str, user: str, password: str, records: list[dict],
                   legs: list[dict] | None = None, layer_meta: dict | None = None,
-                  areas: dict | None = None) -> tuple[list[dict], dict, dict]:
-    """Write everything to the graph, then read back what the map needs.
-    Returns (document rows, sites by name, node counts)."""
+                  areas: dict | None = None) -> dict:
+    """Write everything to the graph, then read back everything the map draws.
+    Returns {docs, sites, legs, areas, counts}."""
     import os
     from neo4j import GraphDatabase
 
@@ -198,4 +227,6 @@ def sync_and_read(uri: str, user: str, password: str, records: list[dict],
         docs = [{"doc": dict(r["doc"]), "creator": r["creator"], "sites": r["sites"], "is_regulation": r["is_regulation"]}
                 for r in driver.execute_query(DOCS_QUERY, database_=db).records]
         sites = {dict(r["s"])["name"]: dict(r["s"]) for r in driver.execute_query(SITES_QUERY, database_=db).records}
-    return docs, sites, counts
+        layer_order = [layer["id"] for layer in (layer_meta or {}).get("layers", [])]
+        return {"docs": docs, "sites": sites, "legs": _read_legs(driver, db),
+                "areas": _read_areas(driver, db, layer_order), "counts": counts}

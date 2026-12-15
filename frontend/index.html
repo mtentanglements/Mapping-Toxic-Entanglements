@@ -114,6 +114,7 @@
   .lsw.gap { background: repeating-linear-gradient(45deg, #94a3b8 0 2px, transparent 2px 5px); box-shadow: inset 0 0 0 1px #64748b; }
   .st { font: 500 10px var(--mono); padding: 1px 6px; border-radius: 999px; white-space: nowrap; flex: none; }
   .st.real { background: #dcfce7; color: #166534; }
+  .st.inferred { background: #e0e7ff; color: #3730a3; }
   .st.synthetic { background: #fef3c7; color: #92400e; }
   .st.missing { background: #f1f5f9; color: #475569; border: 1px dashed #94a3b8; }
   .st.error { background: #fee2e2; color: #991b1b; }
@@ -121,9 +122,11 @@
   .lbtn:hover { background: var(--muted); color: var(--foreground); }
   .lbtn svg { width: 12px; height: 12px; }
   .lbtn[aria-expanded="true"] { background: var(--lumesec); color: #fff; border-color: var(--lumesec); }
+  .linfo a { color: var(--primary, #1e3a8a); text-decoration: underline; }
   .linfo { margin: 2px 0 8px 22px; padding: 8px 10px; background: var(--muted); border-radius: 8px; line-height: 1.45; }
   .linfo p { margin: 0 0 5px; } .linfo p:last-child { margin: 0; }
   .linfo .warn { color: #92400e; font-weight: 500; }
+  .linfo .inf { color: #3730a3; font-weight: 500; }
   .linfo code { font: 10.5px var(--mono); background: var(--card); padding: 0 3px; border-radius: 3px; }
   .muted { color: var(--muted-foreground); }
   .syn-tag { font: 600 10px var(--mono); letter-spacing: .06em; color: #92400e; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 5px; padding: 2px 6px; cursor: pointer; white-space: nowrap; box-shadow: 0 2px 6px -2px rgba(0,0,0,.25); }
@@ -337,7 +340,7 @@
     <button class="btn" id="btn-reset">All years</button>
     <span class="help">Drag across the timeline to choose years.</span>
     <span>Showing <span class="range" id="range-label"></span></span>
-    <span class="build" title="Version of this page">v7 Dec · MapLibre</span>
+    <span class="build" title="Version of this page">v7.2 Dec · MapLibre</span>
   </div>
   <svg id="tl" role="img" aria-label="Timeline of records"></svg>
 </section>
@@ -375,7 +378,7 @@ const PATH_TYPES = {
   migration: { label: "Migration", color: "#BE185D" },
 };
 const EVIDENCE = { documented: "Documented", testimony: "Testimony", inferred: "Inferred" };
-const STATUS_LABEL = { real: "Real", synthetic: "Synthetic", missing: "Needed", error: "Error" };
+const STATUS_LABEL = { real: "Real", inferred: "Inferred boundary", synthetic: "Synthetic", missing: "Needed", error: "Error" };
 const PATH_LAYERS = ["path-documented", "path-testimony", "path-inferred"];   // one MapLibre layer per evidence level
 const ICON = {
   play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>',
@@ -440,6 +443,7 @@ const LAYERS_ON = (() => {
 
 /* ============ SMALL HELPERS ============ */
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const escLinks = s => esc(s).replace(/https?:\/\/[^\s<]+[^\s<.,;)]/g, u => `<a href="${u}" target="_blank" rel="noopener">${u.replace(/^https?:\/\/(www\.)?/, "").split("/")[0]}</a>`);   // links in sheet text become clickable
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 function rgb(hex) {
@@ -1076,9 +1080,10 @@ function renderLegend() {
 function layerInfoHtml(L) {
   const lines = [];
   if (L.status === "synthetic") lines.push('<p class="warn">Placeholder with invented values. Replace it with real data before using it for analysis.</p>');
+  if (L.status === "inferred") lines.push('<p class="inf">Inferred boundary: drawn by the project from its research, not a measured dataset. Cite it as the project\'s finding.</p>');
   if (L.status === "error") lines.push('<p class="warn">The layer file has a problem and is left off the map. See the build summary on GitHub.</p>');
-  if (L.what_to_get && L.status !== "real") lines.push(`<p><b>Needed:</b> ${esc(L.what_to_get)}</p>`);
-  if (L.real_source) lines.push(`<p><b>${L.status === "real" ? "Source" : "Where to get it"}:</b> ${esc(L.real_source)}</p>`);
+  if (L.what_to_get && L.status !== "real" && L.status !== "inferred") lines.push(`<p><b>Needed:</b> ${escLinks(L.what_to_get)}</p>`);
+  if (L.real_source) lines.push(`<p><b>${L.status === "real" || L.status === "inferred" ? "Source" : "Where to get it"}:</b> ${escLinks(L.real_source)}</p>`);
   if (L.required_fields.length) lines.push(`<p><b>Columns:</b> ${L.required_fields.map(f => `<code>${esc(f)}</code>`).join(" ")}</p>`);
   if (L.licence) lines.push(`<p><b>Licence:</b> ${esc(L.licence)}</p>`);
   if (L.features) lines.push(`<p class="muted">${L.features} features</p>`);
@@ -1099,7 +1104,7 @@ function layerRowHtml(L) {
 
 function renderLayersPanel() {
   const el = document.getElementById("layers"), c = layersMeta.counts || {};
-  const summary = [c.real && `${c.real} real`, c.synthetic && `${c.synthetic} synthetic`, c.missing && `${c.missing} needed`]
+  const summary = [c.real && `${c.real} real`, c.inferred && `${c.inferred} inferred`, c.synthetic && `${c.synthetic} synthetic`, c.missing && `${c.missing} needed`]
     .filter(Boolean).join(" · ") || "No area layers yet";
   el.innerHTML = fold("Layers", UI.layers) + `<div class="legend-body">
     <div class="lsum">${summary}</div>

@@ -1,5 +1,11 @@
 # Changes
 
+## v7.2 (December 2026): the map is built from the graph
+
+- Each run writes the sheet into Neo4j, then builds the map from what it reads back: records, places, pathway legs and area links. The graph is now the source the public map comes from.
+- If Neo4j can't be reached, the map is not redeployed: the last good version stays online, the sheet's Check results are still updated, and the run summary explains how to resume the database.
+- Layer status **inferred** ("Inferred boundary" on the map) for outlines the project draws itself; links in layer info are clickable; the INSEE download is retried.
+
 ## v7 (December 2026): layers from the sheet
 
 - **Layers tab in the sheet** replaces `layers/layers.csv`. Each row points to a download link, a data.gouv.fr dataset page, a file in the shared Drive folder (`drive:<name>`) or a repository file; several sources can be joined with ` | `.

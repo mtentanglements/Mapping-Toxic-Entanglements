@@ -68,11 +68,12 @@ class Report:
         if footer:
             self.say(footer)
 
-    def finish(self, ok: bool) -> None:
+    def finish(self, ok: bool, published: bool = True) -> None:
         path = os.getenv("GITHUB_STEP_SUMMARY")
         if not path:
             return
-        head = "## Map published" if ok else "## Map not published: fix the sheet and run again"
+        head = ("## Map published" if published else "## Map kept as it was: Neo4j couldn't be reached") if ok \
+            else "## Map not published: fix the sheet and run again"
         body = "\n".join(f"- {l}" if l and not l.startswith(("#", "-")) else l for l in self.lines)
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"{head}\n\n{body}\n")
@@ -269,31 +270,48 @@ def check_layers(source, config, records, legs, report, feedback):
     layer_files, layer_meta, areas, warnings, results = area_layers.build(ROOT, places_now, sheet_rows, drive_for(config))
     feedback.ready[config["layers_tab"]] = results
     c = layer_meta["counts"]
-    report.say(f"Area layers: {c['real']} real, {c['synthetic']} synthetic placeholder(s), {c['missing']} still needed"
+    report.say(f"Area layers: {c['real']} real, {c['inferred']} inferred, {c['synthetic']} synthetic placeholder(s), {c['missing']} still needed"
                + (f", {c['error']} left off the map (see below)" if c["error"] else "")
                + f"; {len(areas)} place(s) fall in or near a layer.")
     return layer_files, layer_meta, areas, warnings
 
 
-def sync_graph(args, records, legs, layer_meta, areas, pdfs, report) -> tuple[list[dict], dict]:
-    """Step 5: update Neo4j and read the map's records back from it. Falls back to the sheet."""
+class GraphUnavailable(Exception):
+    """Neo4j couldn't be reached: the public map is left as it is."""
+
+
+def sync_graph(args, records, legs, layer_meta, areas, pdfs, report):
+    """Step 5: update Neo4j, then read back everything the map draws, so the map is built from the graph.
+    Returns (docs, sites, legs, areas). Raises GraphUnavailable if Neo4j can't be reached."""
     creds = [os.getenv(k) for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD")]
     report.say("")
     if args.no_graph:
-        report.say("Graph: skipped (--no-graph).")
+        report.say("Graph: skipped (--no-graph). The map was built straight from the sheet.")
     elif not all(creds):
         report.say("WARNING: Graph not updated: the NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD secrets aren't set. "
                    "The map was built straight from the sheet.")
     else:
         import graph
         try:
-            rows, sites, counts = graph.sync_and_read(*creds, records, legs, layer_meta, areas)
-            report.say("Graph updated: " + ", ".join(f"{n} {label}" for label, n in counts.items()) + ".")
-            return map_files.docs_from_graph(rows, pdfs), sites
+            g = graph.sync_and_read(*creds, records, legs, layer_meta, areas)
         except Exception as e:
-            report.say(f"WARNING: Graph not updated ({type(e).__name__}: {e}). If the Neo4j database is paused, "
-                       "open console.neo4j.io and click Resume, then run again. The map was built straight from the sheet.")
-    return map_files.docs_from_records(records, pdfs)
+            raise GraphUnavailable(f"{type(e).__name__}: {e}") from e
+        report.say("Graph updated: " + ", ".join(f"{n} {label}" for label, n in g["counts"].items())
+                   + ". The map was built from the graph.")
+        return map_files.docs_from_graph(g["docs"], pdfs), g["sites"], g["legs"], g["areas"]
+    docs, sites = map_files.docs_from_records(records, pdfs)
+    return docs, sites, legs, areas
+
+
+def keep_last_map(reason: str, report) -> None:
+    """Neo4j is down: tell the workflow not to deploy, so the last good map stays online."""
+    report.say(f"WARNING: Neo4j couldn't be reached ({reason}). The map was NOT updated: the last version stays "
+               "online. If the database is paused, open console.neo4j.io and click Resume, then run again. "
+               "Check results in the sheet were still updated.")
+    if out := os.getenv("GITHUB_OUTPUT"):
+        with open(out, "a", encoding="utf-8") as f:
+            f.write("publish=false\n")
+    report.finish(ok=True, published=False)
 
 
 def write_site(out: Path, outputs: dict, layer_files: dict, docs: list[dict]) -> list[str]:
@@ -370,7 +388,10 @@ def run(args, config, source, report, feedback) -> None:
     layer_files, layer_meta, areas, layer_warnings = check_layers(source, config, records, legs, report, feedback)
 
     pdfs = {f.name for f in (ROOT / "files").glob("*.pdf")}
-    docs, sites = sync_graph(args, records, legs, layer_meta, areas, pdfs, report)
+    try:
+        docs, sites, legs, areas = sync_graph(args, records, legs, layer_meta, areas, pdfs, report)
+    except GraphUnavailable as e:
+        return keep_last_map(str(e), report)
 
     outputs = map_files.build_outputs(docs, sites, legs, areas, layer_meta)
     map_files.safety_check(outputs)
@@ -390,6 +411,9 @@ def run(args, config, source, report, feedback) -> None:
     if url := map_url():
         report.say("")
         report.say(f"**Open the map: {url}** (refresh the page if it still shows the old version)")
+    if out := os.getenv("GITHUB_OUTPUT"):
+        with open(out, "a", encoding="utf-8") as f:
+            f.write("publish=true\n")
     report.finish(ok=True)
 
 

@@ -18,6 +18,8 @@ Status:
   real       real data, shown as is
   synthetic  a placeholder with invented values (made by make_synthetic_layers.py); shown with a
              SYNTHETIC label so nobody mistakes it for data
+  inferred   drawn by the project from its own research (e.g. an area where no public data
+             exists), not a measured dataset; labelled "Inferred boundary" on the map
   needed     no data yet; listed on the map as "Needed" with where to get it ("missing" also works)
 """
 from __future__ import annotations
@@ -31,7 +33,7 @@ from pathlib import Path
 import layer_sources
 from places import public_point
 
-STATUSES = {"real", "synthetic", "missing"}
+STATUSES = {"real", "synthetic", "inferred", "missing"}
 KINDS = {"zones", "points", "grid", "gap", "boundaries"}
 GEOMS = {"Polygon": {"Polygon", "MultiPolygon"}, "Point": {"Point", "MultiPoint"}}
 # How far from a place's point to look, by kind of place. A country's centre says little, so only "inside" counts.
@@ -236,7 +238,7 @@ def check(row: dict, root: Path, drive) -> tuple[dict | None, list[str], list[st
     lid, problems = row["id"], []
     status, kind = row.get("status", "").lower(), row.get("kind", "").lower()
     if status not in STATUSES:
-        return None, [f"Layer '{lid}': status must be real, synthetic or needed (not '{row.get('status')}')."], []
+        return None, [f"Layer '{lid}': status must be real, synthetic, inferred or needed (not '{row.get('status')}')."], []
     if kind not in KINDS:
         problems.append(f"Layer '{lid}': kind should be zones, points, grid, boundaries or gap (not '{row.get('kind')}').")
     if status == "missing":
@@ -397,5 +399,5 @@ def build(root: Path, sites: dict, sheet_rows: list[dict] | None = None, drive=N
                 head = f"OK: {n} feature{'' if n == 1 else 's'} on the map" + (
                     ". Check: " + " ".join(p.split(": ", 1)[-1] for p in problems) if problems else "")
             results[row["_row"]] = f"{head} ({'; '.join(notes)}) · {today}" if notes else f"{head} · {today}"
-    counts = {s: sum(1 for m in manifest if m["status"] == s) for s in ("real", "synthetic", "missing", "error")}
+    counts = {s: sum(1 for m in manifest if m["status"] == s) for s in ("real", "inferred", "synthetic", "missing", "error")}
     return files, {"layers": manifest, "counts": counts}, join(sites, usable), warnings, results

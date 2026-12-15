@@ -90,7 +90,7 @@ In the repository: **Settings → Secrets and variables → Actions → New repo
 
 Once the `.json` file is saved as a secret, you can delete your downloaded copy.
 
-The Neo4j secrets are optional. Without them, or if the database is paused, the map is still built straight from the sheet, and the run shows a warning that the graph wasn't updated.
+The map is built from the Neo4j graph. If the database can't be reached (for example it is paused), the run still updates the Check results in the sheet but leaves the last map online, and its summary says so: resume the database at console.neo4j.io and run again. Without Neo4j secrets (first setup) the map is built straight from the sheet, with a warning.
 
 ### 4. Turn on GitHub Pages
 
