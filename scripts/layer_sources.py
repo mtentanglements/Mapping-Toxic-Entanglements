@@ -27,6 +27,7 @@ import sqlite3
 import struct
 import tempfile
 import urllib.parse
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -117,13 +118,19 @@ def apply_renames(features: list[dict], text: str) -> list[str]:
 
 
 # ---------- getting the bytes ----------
-def _download(url: str) -> bytes:
+def _download(url: str, attempts: int = 3) -> bytes:
+    """Some sites (insee.fr) drop long downloads now and then, so try a few times before giving up."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            data = r.read(MAX_DOWNLOAD + 1)
-    except Exception as e:
-        raise SourceError(f"couldn't download {url} ({e}). Check the link opens in a browser without signing in.")
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                data = r.read(MAX_DOWNLOAD + 1)
+            break
+        except Exception as e:
+            if attempt == attempts:
+                raise SourceError(f"couldn't download {url} after {attempts} tries ({e}). "
+                                  "Check the link opens in a browser without signing in.")
+            time.sleep(10 * attempt)
     if len(data) > MAX_DOWNLOAD:
         raise SourceError(f"{url} is larger than {MAX_DOWNLOAD // 2**20} MB.")
     return data
