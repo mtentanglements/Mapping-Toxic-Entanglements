@@ -221,6 +221,16 @@
   .area:hover { border-color: color-mix(in srgb, var(--lumesec) 45%, var(--border)); }
   .area .lsw { margin-top: 4px; }
   .areas.none { font-size: 12px; color: var(--muted-foreground); }
+  /* chains: answered by the Neo4j graph at publish time (data/graph.json) */
+  .chain { padding: 10px 12px 2px; display: grid; gap: 6px; }
+  .chain .relay { font-size: 12px; line-height: 1.4; background: #fef3c7; color: #78350f; border-radius: 8px; padding: 6px 9px; }
+  .chain .sub { font-size: 11px; color: var(--muted-foreground); margin-top: 2px; }
+  .chain .hop { display: block; width: 100%; text-align: left; border: 1px solid var(--border); background: var(--card); border-radius: 8px; padding: 6px 9px; font: inherit; font-size: 12.5px; line-height: 1.35; cursor: pointer; color: inherit; }
+  .chain .hop:hover { border-color: var(--lumesec); }
+  .chain .hop .via { color: var(--muted-foreground); }
+  .chain .follow { justify-self: start; }
+  .chain.none { font-size: 12px; color: var(--muted-foreground); }
+  .marker.relay .dot { outline: 2.5px solid #B45309; outline-offset: 2px; }
   .maplibregl-ctrl-attrib { font-size: 10.5px; }
 
   /* timeline */
@@ -348,7 +358,7 @@
     <button class="btn" id="btn-reset">All years</button>
     <span class="help">Drag across the timeline to choose years.</span>
     <span>Showing <span class="range" id="range-label"></span></span>
-    <span class="build" title="Version of this page">v7.2 Dec · MapLibre</span>
+    <span class="build" title="Version of this page">v7.3 Dec · MapLibre</span>
   </div>
   <svg id="tl" role="img" aria-label="Timeline of records"></svg>
 </section>
@@ -423,10 +433,12 @@ const state = {
   playing: null,               // timer while the timeline plays
   view: "all",                 // evidence view (see VIEWS)
   paths: false, route: null, step: 0,   // pathways shown, route being followed, current leg
+  chain: null,                 // place whose chains (from the graph) are drawn on the map
   layersOn: new Set(), layerInfo: null, bannerHidden: false,
 };
 /* the published data (site/data/), loaded once */
 let docs = [], sites = null, conns = null, pathways = featureCollection(), layersMeta = { layers: [], counts: {} };
+let insights = { available: false };     // chains and relay points, computed by Neo4j when the map was published
 const G = {                    // the map and what is drawn on it
   map: null, ready: false, mode: "globe",
   home: { center: [-38, 22], zoom: 1.55 }, homeFlat: { center: [-30, 25], zoom: 1.2 },
@@ -567,9 +579,32 @@ function pathInWin(p) {
   if (state.mode === "all") return true;
   return p.start_year <= state.win[1] && (p.end_year || p.start_year) >= state.win[0];
 }
-/* which legs to draw: a chosen route shows all its legs; otherwise the view's types within the years */
+/* ---- chains: where kepone went next from a place, and where it came from (answered by the graph) ---- */
+const hubOf = name => insights.available ? insights.hubs.find(h => h.site === name) : null;
+function chainsOf(name) {
+  if (!insights.available) return { down: [], up: [] };
+  const down = insights.chains[name] || [];
+  const up = Object.entries(insights.chains).flatMap(([origin, cs]) =>
+    cs.filter(c => c.reached === name).map(c => ({ ...c, origin })));
+  return { down, up: up.sort((a, b) => a.steps - b.steps || a.origin.localeCompare(b.origin)) };
+}
+const chainActive = () => state.chain && state.sel && state.sel.type === "site" && state.sel.key === state.chain;
+function chainLegIds(name) {
+  const { down, up } = chainsOf(name);
+  return new Set([...down, ...up].flatMap(c => c.legs));
+}
+function followChain(name) {
+  if (chainActive()) { state.chain = null; return render(); }
+  state.chain = name; state.paths = true; state.route = null;
+  render();
+  const { down, up } = chainsOf(name), names = new Set([name, ...[...down, ...up].flatMap(c => c.places)]);
+  const pts = [...names].map(n => G.markers.get(n)).filter(Boolean);
+  if (pts.length > 1) fitPoints(pts);
+}
+/* which legs to draw: a followed chain, or a chosen route's legs, or the view's types within the years */
 function visiblePaths() {
   if (!state.paths) return [];
+  if (chainActive()) { const ids = chainLegIds(state.chain); return pathways.features.map(f => f.properties).filter(p => ids.has(p.id)); }
   if (state.route) return routeLegs(state.route);
   const types = view().paths;
   return pathways.features.map(f => f.properties).filter(p => types.includes(p.type) && pathInWin(p));
@@ -724,6 +759,8 @@ function syncMarkers(siteFC) {
     mk.btn.setAttribute("aria-pressed", !!(state.sel && state.sel.type === "site" && state.sel.key === p.name));
     mk.btn.setAttribute("aria-label", `${p.name}: ${plural(p.n, "record")}`);
     mk.btn.classList.toggle("lit", lit.has(p.name) || !!(leg && (leg.from === p.name || leg.to === p.name)));
+    const hub = hubOf(p.name);
+    mk.btn.classList.toggle("relay", !!(hub && hub.relay));
     mk.btn.querySelector(".mlabel").innerHTML = `${esc(shortName(p.name))}<span class="n">${p.n}</span>`;
     mk.n = p.n;
   }
@@ -1023,6 +1060,7 @@ function selectSite(name) {
   const same = state.sel && state.sel.type === "site" && state.sel.key === name;
   state.sel = same ? null : { type: "site", key: name };
   state.focusDoc = null;
+  if (state.chain !== name) state.chain = null;
   if (!same && !UI.panel) setUI("panel", true);
   if (!same) { const mk = G.markers.get(name); if (mk) flyTo(mk.lat, mk.lon); ripple(name); }
   render();
@@ -1080,6 +1118,9 @@ function renderLegend() {
       Object.entries(PATH_TYPES).map(([k, t]) => `<div class="row"><span class="tdot" style="background:${t.color}"></span><span>${t.label}</span></div>`).join("") +
       '<div class="row"><span class="pl"></span><span>Documented</span></div><div class="row"><span class="pl testimony"></span><span>Testimony</span></div>' +
       '<div class="row"><span class="pl inferred"></span><span>Inferred</span></div>';
+  }
+  if (insights.available && insights.hubs.some(h => h.relay)) {
+    el.innerHTML += '<div class="row" style="margin-top:8px"><span class="sw" style="background:transparent;outline:2.5px solid #B45309;outline-offset:1px"></span><span>Relay point: kepone arrives and is passed on</span></div>';
   }
   el.innerHTML = toggle + `<div class="legend-body">${el.innerHTML}</div>`;
   el.classList.toggle("closed", !UI.legend);
@@ -1264,6 +1305,20 @@ function areasBlock() {
       <span class="muted">${a.match === "within" ? "Inside" : `Within ${a.km} km`} · ${esc(a.summary)}</span></span></button>`;
   }).join("")}</div>`;
 }
+const via = c => c.places.length > 2 ? ` <span class="via">via ${c.places.slice(1, -1).map(n => esc(shortName(n))).join(", ")}</span>` : "";
+const steps = n => `${n} step${n === 1 ? "" : "s"}`;
+function chainBlock() {
+  if (!insights.available || !state.sel || state.sel.type !== "site") return "";
+  const name = state.sel.key, { down, up } = chainsOf(name), hub = hubOf(name);
+  if (!down.length && !up.length) return '<div class="chain none">No recorded movement of kepone to or from this place yet.</div>';
+  const relay = hub && hub.relay
+    ? `<div class="relay"><b>Relay point.</b> Kepone arrives here and is passed on (${hub.inbound} in, ${hub.outbound} out)${hub.through ? `, on ${hub.through} chain${hub.through === 1 ? "" : "s"} through it` : ""}.</div>` : "";
+  const hop = (target, c, label) => `<button class="hop" data-chain-site="${esc(target)}"><b>${esc(shortName(label))}</b> · ${steps(c.steps)}${via(c)}</button>`;
+  return `<div class="chain"><div class="areas-h">Follow the chain · from the graph</div>${relay}` +
+    (down.length ? `<div class="sub">Went on to ${down.length} place${down.length === 1 ? "" : "s"}</div>` + down.map(c => hop(c.reached, c, c.reached)).join("") : "") +
+    (up.length ? `<div class="sub">Came from ${up.length} place${up.length === 1 ? "" : "s"}</div>` + up.map(c => hop(c.origin, c, c.origin)).join("") : "") +
+    `<button class="btn follow" id="follow-chain">${chainActive() ? "Stop following" : "Follow on map"}</button></div>`;
+}
 function renderPanel() {
   const panel = document.getElementById("panel");
   let list = docs.filter(inWin), title = "All records", clear = false;
@@ -1285,7 +1340,7 @@ function renderPanel() {
       <div class="count">${list.length} record${list.length === 1 ? "" : "s"} · ${span}</div></div>
       ${clear ? '<button class="btn" id="clear-sel">Show all</button>' : ""}
       ${fold(UI.panel ? "Hide" : "Records", UI.panel, 'id="panel-fold" aria-label="Show or hide the records"')}</div>` +
-    areasBlock() +
+    chainBlock() + areasBlock() +
     (list.length ? `<div class="cards">${list.map(card).join("")}</div>` : '<div class="empty">No records in these years. Widen the timeline selection.</div>');
   document.querySelector("main").classList.toggle("panel-closed", !UI.panel);
   document.getElementById("panel-fold").onclick = () => { setUI("panel", !UI.panel); renderPanel(); };
@@ -1301,6 +1356,9 @@ function renderPanel() {
     panel.addEventListener("keydown", ev => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList.contains("card")) { ev.preventDefault(); focusRecord(ev.target.dataset.id); } });
   }
   panel.querySelectorAll("[data-area]").forEach(b => b.onclick = () => zoomToLayer(b.dataset.area));
+  panel.querySelectorAll("[data-chain-site]").forEach(b => b.onclick = () => selectSite(b.dataset.chainSite));
+  const fc = document.getElementById("follow-chain");
+  if (fc) fc.onclick = () => followChain(state.sel.key);
   const c = document.getElementById("clear-sel");
   if (c) c.onclick = () => { state.sel = null; state.focusDoc = null; render(); };
   const f = panel.querySelector(".card.focus");
@@ -1429,6 +1487,7 @@ async function loadData() {
   [docs, sites, conns] = await Promise.all([get("documents.json"), get("sites.geojson"), get("connections.geojson")]);
   pathways = await get("pathways.geojson").catch(() => featureCollection());     // optional in older builds
   layersMeta = await get("layers.json").catch(() => ({ layers: [], counts: {} }));
+  insights = await get("graph.json").catch(() => ({ available: false }));          // absent when built without Neo4j
 }
 
 function initState() {

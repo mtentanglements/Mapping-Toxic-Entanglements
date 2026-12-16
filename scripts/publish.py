@@ -282,7 +282,8 @@ class GraphUnavailable(Exception):
 
 def sync_graph(args, records, legs, layer_meta, areas, pdfs, report):
     """Step 5: update Neo4j, then read back everything the map draws, so the map is built from the graph.
-    Returns (docs, sites, legs, areas). Raises GraphUnavailable if Neo4j can't be reached."""
+    Returns (docs, sites, legs, areas, insights). Raises GraphUnavailable if Neo4j can't be reached.
+    insights (chains and hubs) come only from the graph; without it the map hides that feature."""
     creds = [os.getenv(k) for k in ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD")]
     report.say("")
     if args.no_graph:
@@ -298,9 +299,17 @@ def sync_graph(args, records, legs, layer_meta, areas, pdfs, report):
             raise GraphUnavailable(f"{type(e).__name__}: {e}") from e
         report.say("Graph updated: " + ", ".join(f"{n} {label}" for label, n in g["counts"].items())
                    + ". The map was built from the graph.")
-        return map_files.docs_from_graph(g["docs"], pdfs), g["sites"], g["legs"], g["areas"]
+        ins = g["insights"]
+        if not ins.get("available"):
+            report.say(f"WARNING: Graph analysis (chains and relay points) failed: {ins.get('error')}. "
+                       "The map was still published, without that feature.")
+        else:
+            report.say(f"Graph analysis: {sum(len(v) for v in ins['chains'].values())} chain(s) from "
+                       f"{len(ins['chains'])} place(s); relay points: "
+                       + (", ".join(h["site"] for h in ins["hubs"] if h["relay"]) or "none") + ".")
+        return map_files.docs_from_graph(g["docs"], pdfs), g["sites"], g["legs"], g["areas"], ins
     docs, sites = map_files.docs_from_records(records, pdfs)
-    return docs, sites, legs, areas
+    return docs, sites, legs, areas, {"available": False}
 
 
 def keep_last_map(reason: str, report) -> None:
@@ -389,11 +398,12 @@ def run(args, config, source, report, feedback) -> None:
 
     pdfs = {f.name for f in (ROOT / "files").glob("*.pdf")}
     try:
-        docs, sites, legs, areas = sync_graph(args, records, legs, layer_meta, areas, pdfs, report)
+        docs, sites, legs, areas, insights = sync_graph(args, records, legs, layer_meta, areas, pdfs, report)
     except GraphUnavailable as e:
         return keep_last_map(str(e), report)
 
     outputs = map_files.build_outputs(docs, sites, legs, areas, layer_meta)
+    outputs["graph.json"] = insights if insights.get("available") else {"available": False}   # errors stay in the log
     map_files.safety_check(outputs)
     hosted = write_site(args.out, outputs, layer_files, docs)
 

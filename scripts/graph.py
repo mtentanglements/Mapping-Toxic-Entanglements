@@ -135,6 +135,69 @@ RETURN s.name AS site, l.id AS layer, l.title AS title, l.status AS status, type
 """
 
 
+# ---------- what only the graph can answer ----------
+# Kepone's movement: trade, ownership and migration (regulatory links are authority, not movement).
+MOVES = "COMMODITY_CHAIN|OWNERSHIP_CHAIN|MIGRATION_PATHWAY"
+# Every chain of 1 to 6 legs that never revisits a place and never goes back in time
+# (each leg starts in or after the year the previous one started).
+# Cypher has no built-in "distinct list", so the reduce() keeps the query free of plugins (AuraDB Free has none).
+CHAINS_QUERY = f"""
+MATCH p = (a:Site)-[:{MOVES}*1..6]->(b:Site)
+WHERE a <> b
+  AND size(nodes(p)) = size(reduce(seen = [], n IN nodes(p) | CASE WHEN n IN seen THEN seen ELSE seen + n END))
+WITH a, b, p, relationships(p) AS rels
+WHERE all(i IN range(0, size(rels) - 2)
+          WHERE coalesce(rels[i + 1].start_year, 9999) >= coalesce(rels[i].start_year, -9999))
+RETURN a.name AS origin, b.name AS reached, length(p) AS steps,
+       [n IN nodes(p) | n.name] AS places, [r IN rels | r.id] AS legs, [r IN rels | type(r)] AS kinds
+"""
+# How many movement legs arrive at and leave each place, and how many regulatory links touch it.
+HUBS_QUERY = f"""
+MATCH (s:Site)
+OPTIONAL MATCH (s)<-[i:{MOVES}]-(:Site)
+WITH s, count(i) AS inbound
+OPTIONAL MATCH (s)-[o:{MOVES}]->(:Site)
+WITH s, inbound, count(o) AS outbound
+OPTIONAL MATCH (s)-[g:REGULATORY_LINK]-(:Site)
+RETURN s.name AS site, inbound, outbound, count(g) AS regulatory
+"""
+
+
+def _read_insights(driver, db) -> dict:
+    """Chains (where kepone went next, counting indirect steps) and hubs (places that pass it on)."""
+    best: dict[tuple, dict] = {}
+    for r in driver.execute_query(CHAINS_QUERY, database_=db).records:
+        key = (r["origin"], r["reached"])
+        if key not in best or r["steps"] < best[key]["steps"]:      # keep the shortest chain per pair
+            best[key] = {"reached": r["reached"], "steps": r["steps"], "places": list(r["places"]),
+                         "legs": list(r["legs"]), "kinds": list(r["kinds"])}
+    chains: dict[str, list] = {}
+    for (origin, _), c in sorted(best.items(), key=lambda kv: (kv[0][0], kv[1]["steps"], kv[1]["reached"])):
+        chains.setdefault(origin, []).append(c)
+    through: dict[str, int] = {}          # how many chains pass THROUGH a place (not start or end there)
+    for c in best.values():
+        for name in c["places"][1:-1]:
+            through[name] = through.get(name, 0) + 1
+    hubs = []
+    for r in driver.execute_query(HUBS_QUERY, database_=db).records:
+        name = r["site"]
+        if not (r["inbound"] or r["outbound"] or r["regulatory"]):
+            continue
+        hubs.append({"site": name, "inbound": r["inbound"], "outbound": r["outbound"],
+                     "regulatory": r["regulatory"], "reach": len(chains.get(name, [])),
+                     "through": through.get(name, 0), "relay": bool(r["inbound"] and r["outbound"])})
+    hubs.sort(key=lambda h: (-h["through"], -h["reach"], -(h["inbound"] + h["outbound"]), h["site"]))
+    return {"available": True, "source": "Neo4j", "chains": chains, "hubs": hubs}
+
+
+def _safe_insights(driver, db) -> dict:
+    """A failed analysis must not block publishing: the map simply hides the chain feature."""
+    try:
+        return _read_insights(driver, db)
+    except Exception as e:  # noqa: BLE001 (any driver or query error)
+        return {"available": False, "error": f"{type(e).__name__}: {e}"}
+
+
 def _write(session, query: str, **params) -> None:
     session.execute_write(lambda tx: tx.run(query, **params).consume())
 
@@ -206,7 +269,7 @@ def sync_and_read(uri: str, user: str, password: str, records: list[dict],
                   legs: list[dict] | None = None, layer_meta: dict | None = None,
                   areas: dict | None = None) -> dict:
     """Write everything to the graph, then read back everything the map draws.
-    Returns {docs, sites, legs, areas, counts}."""
+    Returns {docs, sites, legs, areas, insights, counts}."""
     import os
     from neo4j import GraphDatabase
 
@@ -229,4 +292,5 @@ def sync_and_read(uri: str, user: str, password: str, records: list[dict],
         sites = {dict(r["s"])["name"]: dict(r["s"]) for r in driver.execute_query(SITES_QUERY, database_=db).records}
         layer_order = [layer["id"] for layer in (layer_meta or {}).get("layers", [])]
         return {"docs": docs, "sites": sites, "legs": _read_legs(driver, db),
-                "areas": _read_areas(driver, db, layer_order), "counts": counts}
+                "areas": _read_areas(driver, db, layer_order),
+                "insights": _safe_insights(driver, db), "counts": counts}

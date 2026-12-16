@@ -1,5 +1,12 @@
 # Changes
 
+## v7.3 (December 2026): the graph answers questions
+
+- **Follow the chain.** Each run asks Neo4j for every chain of movement (trade, ownership, migration) of up to six legs that never revisits a place and never goes back in time. The map's place panel now shows where kepone went next from that place and where it came from, counting indirect steps (United States → Germany → Poland). "Follow on map" draws only that place's chains.
+- **Relay points.** The graph also counts legs in and out of each place. Places that receive kepone and pass it on (today Germany and Port-la-Nouvelle) get a ring on the map and a note in their panel.
+- Results are saved in `data/graph.json`. If the analysis fails, the run still publishes and the map hides the feature; without Neo4j (`--no-graph`) the feature is hidden too.
+- Map labels: "Inferred boundary" only, the prototype tag is gone, and the Pathways button's icon draws itself on load.
+
 ## v7.2 (December 2026): the map is built from the graph
 
 - Each run writes the sheet into Neo4j, then builds the map from what it reads back: records, places, pathway legs and area links. The graph is now the source the public map comes from.
